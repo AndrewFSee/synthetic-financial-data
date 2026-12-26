@@ -250,6 +250,19 @@ synfin-evaluate \
 - **Memorization:** the shared model's samples are closer to real training windows. About 5% is expected without memorization, and the evaluation flags NVDA and BA on every seed. Check the privacy section of the report before sharing data from a large pool.
 - TSTR shows no clear difference. Scores for short histories are noisier, since they rest on few real windows.
 
+**Less memorization with another sampler.** The default sampler (`posterior`) starts each sample from a stored training window. `synfin-generate --latent-sampler copula` or `prior` doesn't, which brings memorization down to about the level of separate models but costs realism. Same 30-ticker models, tickers and seeds as above:
+
+| | Own model | Shared, `posterior` (default) | Shared, `copula` | Shared, `prior` |
+|---|---|---|---|---|
+| Full histories: realism | **0.917** | 0.910 | 0.866 | 0.867 |
+| Full histories: memorization | 4.0% | 8.0% | 4.6% | 4.6% |
+| Short histories: realism | 0.865 | **0.918** | 0.876 | 0.895 |
+| Short histories: memorization | 1.3% | 4.2% | 1.6% | 1.4% |
+
+- Neither `copula` nor `prior` triggers a memorization flag, including for NVDA and BA.
+- They lose extreme moves and volatility clustering, mostly for full histories: trimmed kurtosis falls from 7.4 to 3.3 (`copula`) and 4.2 (`prior`), against 8.0 in real data, and the autocorrelation of absolute returns from 0.23 to 0.15 and 0.15, against 0.28. Avoid them for risk or stress testing.
+- To share data for tickers with under about 300 training windows, use the shared model with `prior`: for SNOW, PLTR and ABNB it is more realistic than their own models (0.898 against 0.827 on average), with a similar memorization rate. For UBER and CRWD, with about 600 windows, their own models are more realistic.
+
 A pool of three did not help. With only AAPL, MSFT and JPM, average realism was 0.904 for a model per ticker, 0.872 for a shared model without the ticker input and 0.883 with it; the 30-ticker model reaches 0.903 on the same three. The other models have not been compared.
 
 ### 3. Generate synthetic data
