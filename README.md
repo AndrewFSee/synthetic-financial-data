@@ -215,7 +215,7 @@ Writes:
 - `data/processed/<TICKER>_windows.npz`: the scaled train/val/test windows, plus the scaler and feature names.
 - `checkpoints/<model>_<TICKER>.pt`: a self-describing checkpoint with the architecture, config, feature names and scaler.
 
-For models with a validation split, the checkpoint holds the best-validation weights (EMA weights when `ema_decay` is set).
+For models with a validation split, the checkpoint holds the best-validation weights (EMA weights when `ema_decay` is set). The VAE and DDPM configs also stop early, after 50 epochs without a new best (`early_stopping_patience`).
 
 ### 3. Generate synthetic data
 
@@ -264,7 +264,7 @@ evaluation:
   tstr_task: "volatility"    # or "direction"
 ```
 
-Diffusion and VAE configs also set `gradient_clip`, `lr_scheduler` (`cosine` with `warmup_steps`, or `reduce_on_plateau`) and `ema_decay`. TimeGAN uses `lambda_e`, `lambda_s` and `gamma`.
+Diffusion and VAE configs also set `gradient_clip`, `lr_scheduler` (`cosine` with `warmup_steps`, or `reduce_on_plateau`), `ema_decay` and `early_stopping_patience`. Early stopping is off for Diffusion-TS, whose validation loss was still reaching new lows at epochs 367–500. TimeGAN uses `lambda_e`, `lambda_s` and `gamma`.
 
 ---
 

@@ -30,6 +30,7 @@ from synfin.models.factory import (
     model_kwargs_from_config,
     power_feature_params,
 )
+from synfin.training.callbacks import EarlyStopping
 from synfin.training.checkpoint import save_checkpoint
 from synfin.training.trainer import Trainer, build_scheduler
 from synfin.utils.config import load_config
@@ -185,8 +186,13 @@ def main(argv=None) -> None:
     logger.info("Training complete.")
 
 
-def _make_trainer(model, optimizer, train_loader, cfg, device, log_dir) -> Trainer:
+def _make_trainer(model, optimizer, train_loader, val_loader, cfg, device, log_dir) -> Trainer:
     scheduler, interval = build_scheduler(optimizer, cfg, len(train_loader))
+    callbacks = []
+    patience = cfg.get("early_stopping_patience")
+    if patience and val_loader is not None:
+        # min_delta=0: any new best counts, exactly as in the Trainer's best-weights tracking.
+        callbacks.append(EarlyStopping(patience=patience, min_delta=0.0))
     return Trainer(
         model,
         optimizer,
@@ -197,13 +203,14 @@ def _make_trainer(model, optimizer, train_loader, cfg, device, log_dir) -> Train
         ema_decay=cfg.get("ema_decay"),
         scheduler=scheduler,
         scheduler_interval=interval,
+        callbacks=callbacks,
     )
 
 
 def _train_diffusion(model, train_loader, val_loader, cfg, device, log_dir):
     """Train DiffusionModel / DiffusionTS with the generic Trainer."""
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.get("lr", 2e-4))
-    trainer = _make_trainer(model, optimizer, train_loader, cfg, device, log_dir)
+    trainer = _make_trainer(model, optimizer, train_loader, val_loader, cfg, device, log_dir)
     return trainer.train(
         train_loader,
         epochs=cfg.get("epochs", 500),
@@ -215,7 +222,7 @@ def _train_diffusion(model, train_loader, val_loader, cfg, device, log_dir):
 def _train_vae(model, train_loader, val_loader, cfg, device, log_dir):
     """Train VAE+Copula (ELBO with optional KL annealing), then fit the latent copula."""
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.get("lr", 1e-3))
-    trainer = _make_trainer(model, optimizer, train_loader, cfg, device, log_dir)
+    trainer = _make_trainer(model, optimizer, train_loader, val_loader, cfg, device, log_dir)
     kl_weight = cfg.get("kl_weight", 1.0)
     anneal = cfg.get("kl_annealing", False)
     anneal_epochs = max(1, cfg.get("kl_annealing_epochs", 50))

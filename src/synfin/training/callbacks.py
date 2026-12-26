@@ -69,7 +69,7 @@ class EarlyStopping:
         else:
             self.counter += 1
             if self.counter >= self.patience:
-                logger.info("EarlyStopping triggered after %d epochs.", self.patience)
+                logger.info("Early stopping: no improvement in %d epochs.", self.patience)
                 self.should_stop = True
                 return True
 

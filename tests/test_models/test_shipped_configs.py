@@ -42,3 +42,14 @@ def test_unet_skip_routing(hidden_dims, num_res_blocks):
     net = UNet1D(in_channels=FEAT, hidden_dims=hidden_dims, num_res_blocks=num_res_blocks)
     out = net(torch.randn(3, SEQ, FEAT), torch.randint(0, 100, (3,)))
     assert out.shape == (3, SEQ, FEAT)
+
+
+@pytest.mark.parametrize(
+    "name,patience",
+    [("vae_copula", 50), ("diffusion", 50), ("diffusion_ts", None), ("diffusion_ts_quick", None)],
+)
+def test_shipped_early_stopping(name, patience):
+    cfg = load_config(f"configs/{name}.yaml")["training"]
+    assert cfg["early_stopping_patience"] == patience
+    if cfg.get("kl_annealing"):  # don't stop while the KL weight is still ramping up
+        assert patience >= cfg["kl_annealing_epochs"]

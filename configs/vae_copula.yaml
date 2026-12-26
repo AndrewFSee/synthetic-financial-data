@@ -70,6 +70,9 @@ model:
 
 training:
   epochs: 300
+  # Validation loss bottoms out at epoch 34-46 (AAPL, MSFT, JPM), then rises. Keep this
+  # at least as long as kl_annealing_epochs.
+  early_stopping_patience: 50
   lr: 1.0e-3
   lr_scheduler: "reduce_on_plateau"
   lr_scheduler_patience: 20
