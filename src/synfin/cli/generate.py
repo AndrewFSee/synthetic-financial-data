@@ -6,13 +6,21 @@ result is written as ``<output-dir>/<model>_<TICKER>.npz`` with keys
 ``windows`` (N, seq_len, F), ``feature_names`` and, for the ``returns``
 feature set, ``ohlcv`` (N, seq_len, 5) rebuilt bars (skipped if ``data.features``
 left out a column they need).
+
+A checkpoint trained on several tickers gets one file per ticker,
+``<model>_<run>_<TICKER>.npz``, each with ``--num-samples`` windows un-scaled with
+that ticker's scaler. The VAE's default sampler also draws only from that ticker's
+training windows; the other models don't know tickers, so their files differ only
+in scale.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import torch
@@ -34,7 +42,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--checkpoint", required=True, help="Checkpoint written by synfin-train")
     parser.add_argument("--num-samples", type=int, default=None, help="Default: config value")
     parser.add_argument("--output-dir", default=None, help="Default: config data.synthetic_dir")
-    parser.add_argument("--output-name", default=None, help="Default: <model>_<TICKER>")
+    parser.add_argument("--output-name", default=None, help="Default: <model>_<run name>")
+    parser.add_argument(
+        "--tickers", nargs="+", default=None, help="Default: every ticker the model was trained on"
+    )
     parser.add_argument("--sampler", choices=["ddpm", "ddim"], default=None)
     parser.add_argument("--ddim-steps", type=int, default=None)
     parser.add_argument("--temperature", type=float, default=None, help="VAE latent temperature")
@@ -53,8 +64,10 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 @torch.no_grad()
-def sample_model(model, name: str, n: int, seq_length: int, gen_cfg: dict, device) -> torch.Tensor:
-    """Draw ``n`` scaled windows from a model."""
+def sample_model(
+    model, name: str, n: int, seq_length: int, gen_cfg: dict, device, group: Optional[int] = None
+) -> torch.Tensor:
+    """Draw ``n`` scaled windows from a model (``group``: ticker index, VAE only)."""
     if name == "timegan":
         return model.generate(n, seq_length, device)
     if name == "vae_copula":
@@ -64,6 +77,7 @@ def sample_model(model, name: str, n: int, seq_length: int, gen_cfg: dict, devic
             temperature=gen_cfg.get("temperature", 1.0),
             use_copula=gen_cfg.get("use_copula", True),
             sampler=gen_cfg.get("latent_sampler", "auto"),
+            group=group,
         )
     if name == "diffusion":
         from synfin.models.diffusion.sampler import sample
@@ -99,16 +113,43 @@ def main(argv=None) -> None:
         gen_cfg["use_copula"] = False
     num_samples = args.num_samples or gen_cfg.get("num_samples", 1000)
     seq_length = data["seq_length"]
-    logger.info("Loaded %s from %s; generating %d windows", name, args.checkpoint, num_samples)
+    # Checkpoints from before multi-ticker training keep one scaler at the top level.
+    trained = data.get("tickers") or {data.get("ticker", "synthetic"): data}
+    tickers = list(dict.fromkeys(args.tickers or trained))
+    unknown = [t for t in tickers if t not in trained]
+    if unknown:
+        logger.error("%s was trained on %s, not %s.", args.checkpoint, list(trained), unknown)
+        sys.exit(1)
+    logger.info(
+        "Loaded %s from %s; generating %d windows for %s",
+        name,
+        args.checkpoint,
+        num_samples,
+        ", ".join(tickers),
+    )
 
-    chunks = []
-    for start in range(0, num_samples, args.batch_size):
-        n = min(args.batch_size, num_samples - start)
-        chunks.append(sample_model(model, name, n, seq_length, gen_cfg, device).cpu().numpy())
-    scaled = np.concatenate(chunks)
-    windows = invert_scaling(scaled, data["scaler"]).astype(np.float32)
+    data_cfg = payload["config"].get("data", {})
+    output_dir = Path(args.output_dir or data_cfg.get("synthetic_dir", "data/synthetic"))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stem = args.output_name or "{}_{}".format(name, data.get("ticker", "synthetic"))
+    several = len(trained) > 1
+    for ticker in tickers:
+        group = list(trained).index(ticker) if several else None
+        chunks = []
+        for start in range(0, num_samples, args.batch_size):
+            n = min(args.batch_size, num_samples - start)
+            sample = sample_model(model, name, n, seq_length, gen_cfg, device, group)
+            chunks.append(sample.cpu().numpy())
+        out = _to_output(np.concatenate(chunks), trained[ticker], data)
+        path = output_dir / (f"{stem}_{ticker}.npz" if several else f"{stem}.npz")
+        np.savez(path, **out)
+        logger.info("Saved %s windows to %s", out["windows"].shape, path)
+
+
+def _to_output(scaled: np.ndarray, ticker_data: dict, data: dict) -> dict:
+    """Un-scale windows with one ticker's scaler and rebuild its OHLCV bars if possible."""
+    windows = invert_scaling(scaled, ticker_data["scaler"]).astype(np.float32)
     feature_names = list(data["feature_cols"])
-
     out = {"windows": windows, "feature_names": np.array(feature_names)}
     if data.get("feature_set") == "returns":
         for col in ("HighRange", "LowRange"):
@@ -120,16 +161,9 @@ def main(argv=None) -> None:
             logger.warning("Not writing 'ohlcv' bars: the model was trained without %s.", missing)
         else:
             out["ohlcv"] = windows_to_ohlcv(
-                windows, feature_names, log_volume_base=data.get("log_volume_base", 0.0)
+                windows, feature_names, log_volume_base=ticker_data.get("log_volume_base", 0.0)
             ).astype(np.float32)
-
-    data_cfg = payload["config"].get("data", {})
-    output_dir = Path(args.output_dir or data_cfg.get("synthetic_dir", "data/synthetic"))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    stem = args.output_name or "{}_{}".format(name, data.get("ticker", "synthetic"))
-    path = output_dir / f"{stem}.npz"
-    np.savez(path, **out)
-    logger.info("Saved %s windows to %s", windows.shape, path)
+    return out
 
 
 if __name__ == "__main__":

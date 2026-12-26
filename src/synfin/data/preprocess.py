@@ -25,7 +25,7 @@ split boundary.
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -297,6 +297,44 @@ def _windows_or_empty(
     return create_windows(df, window_size=window_size, feature_cols=feature_cols, stride=stride)
 
 
+def _feature_frame(
+    df: pd.DataFrame,
+    feature_cols: Optional[List[str]],
+    feature_set: str,
+    indicators: Sequence[str],
+    volume_window: int,
+) -> Tuple[pd.DataFrame, List[str]]:
+    """Add the requested features and drop incomplete rows; returns (frame, columns)."""
+    if feature_set not in FEATURE_SETS:
+        raise ValueError(f"Unknown feature_set {feature_set!r}. Use {sorted(FEATURE_SETS)}.")
+
+    if feature_set == "returns":
+        df = compute_return_features(df, volume_window=volume_window)
+    else:
+        df = compute_log_returns(df)
+        df = compute_log_volume(df)
+        df = compute_dollar_volume(df)
+    if indicators:
+        df = add_indicator_features(df, indicators)
+
+    if feature_cols is not None:
+        unknown = [c for c in feature_cols if c not in df.columns]
+        if unknown:
+            raise ValueError(
+                f"Unknown feature columns {unknown} for feature_set {feature_set!r}; "
+                f"available: {list(df.columns)}."
+            )
+    else:
+        feature_cols = list(FEATURE_SETS[feature_set])
+        feature_cols += [INDICATOR_COLUMNS[i] for i in indicators]
+    missing = [c for c in feature_cols if c not in df.columns]
+    if missing:
+        logger.warning("Dropping unavailable feature columns: %s", missing)
+    feature_cols = [c for c in feature_cols if c in df.columns]
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=feature_cols)
+    return df, feature_cols
+
+
 def preprocess(
     df: pd.DataFrame,
     window_size: int = 30,
@@ -330,33 +368,7 @@ def preprocess(
         ``log_volume_base`` (mean log1p volume of the training rows, used to
         rebuild volumes from ``LogVolumeRel``).
     """
-    if feature_set not in FEATURE_SETS:
-        raise ValueError(f"Unknown feature_set {feature_set!r}. Use {sorted(FEATURE_SETS)}.")
-
-    if feature_set == "returns":
-        df = compute_return_features(df, volume_window=volume_window)
-    else:
-        df = compute_log_returns(df)
-        df = compute_log_volume(df)
-        df = compute_dollar_volume(df)
-    if indicators:
-        df = add_indicator_features(df, indicators)
-
-    if feature_cols is not None:
-        unknown = [c for c in feature_cols if c not in df.columns]
-        if unknown:
-            raise ValueError(
-                f"Unknown feature columns {unknown} for feature_set {feature_set!r}; "
-                f"available: {list(df.columns)}."
-            )
-    else:
-        feature_cols = list(FEATURE_SETS[feature_set])
-        feature_cols += [INDICATOR_COLUMNS[i] for i in indicators]
-    missing = [c for c in feature_cols if c not in df.columns]
-    if missing:
-        logger.warning("Dropping unavailable feature columns: %s", missing)
-    feature_cols = [c for c in feature_cols if c in df.columns]
-    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=feature_cols)
+    df, feature_cols = _feature_frame(df, feature_cols, feature_set, indicators, volume_window)
 
     train_df, val_df, test_df = train_val_test_split(df, train_ratio, val_ratio)
     scaler = fit_scaler(train_df, normalization, feature_cols)
@@ -378,6 +390,104 @@ def preprocess(
         "feature_set": feature_set,
         "log_volume_base": log_volume_base,
     }
+
+
+def preprocess_many(
+    frames: Mapping[str, pd.DataFrame],
+    window_size: int = 30,
+    feature_cols: Optional[List[str]] = None,
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
+    stride: int = 1,
+    feature_set: str = "returns",
+    indicators: Sequence[str] = (),
+    volume_window: int = 20,
+) -> Dict:
+    """Preprocess several tickers for training one model on all of them.
+
+    Two things differ from calling :func:`preprocess` per ticker:
+
+    * **Split by date.** The train/val/test boundaries are dates taken from the
+      calendar of all tickers. Splitting each ticker by its own row count would let a
+      shorter history's training rows overlap another ticker's test period, and
+      stocks move together.
+    * **Per-ticker scale, shared centre.** Each ticker is divided by its own training
+      standard deviation, then all are shifted by the same pooled mean, i.e.
+      ``scaled = x / scale_t - c``. Calm and volatile stocks become comparable, and raw
+      0 maps to the same scaled value for every ticker, which the VAE's wick transform
+      needs (its lower bound is a single number).
+
+    Args:
+        frames: Raw OHLCV per ticker, each indexed by date.
+        window_size: Length of each sliding window.
+        feature_cols: Explicit feature columns (see :func:`preprocess`).
+        train_ratio: Fraction of calendar dates for training.
+        val_ratio: Fraction of calendar dates for validation (the rest is test).
+        stride: Window stride.
+        feature_set: "returns" or "levels".
+        indicators: Optional indicators to append.
+        volume_window: Baseline window for ``LogVolumeRel``.
+
+    Returns:
+        Dict with ``feature_cols``, ``feature_set`` and ``tickers``, which maps each
+        ticker to its ``train``, ``val`` and ``test`` windows, ``scaler_params`` and
+        ``log_volume_base``.
+    """
+    if not frames:
+        raise ValueError("No tickers given.")
+    featured, columns = {}, {}
+    for ticker, raw in frames.items():
+        featured[ticker], columns[ticker] = _feature_frame(
+            raw, feature_cols, feature_set, indicators, volume_window
+        )
+    cols = next(iter(columns.values()))
+    if any(c != cols for c in columns.values()):
+        raise ValueError(f"The tickers don't have the same feature columns: {columns}.")
+    calendar = pd.Index([])
+    for df in featured.values():
+        calendar = df.index if calendar.empty else calendar.union(df.index)
+    calendar = calendar.unique().sort_values()
+    train_dates, val_dates, _ = train_val_test_split(calendar, train_ratio, val_ratio)
+
+    parts, scales, sums, n_rows = {}, {}, 0.0, 0
+    for ticker, df in featured.items():
+        in_train = df.index.isin(train_dates)
+        in_val = df.index.isin(val_dates)
+        parts[ticker] = (df[in_train], df[in_val], df[~in_train & ~in_val])
+        train_df = parts[ticker][0]
+        if len(train_df) < window_size:
+            raise ValueError(
+                f"{ticker} has only {len(train_df)} usable rows in the shared training period "
+                f"({calendar[0]} to {train_dates[-1] if len(train_dates) else calendar[0]}); "
+                f"at least {window_size} are needed. Leave it out or start the data later."
+            )
+        scales[ticker] = fit_scaler(train_df, "zscore", cols).scale_
+        sums = sums + (train_df[cols].to_numpy(dtype=float) / scales[ticker]).sum(axis=0)
+        n_rows += len(train_df)
+    center = sums / n_rows
+
+    out: Dict[str, Dict] = {}
+    for ticker, split in parts.items():
+        scale = scales[ticker]
+        windows = []
+        for part in split:
+            part = part.copy()
+            part[cols] = part[cols].to_numpy(dtype=float) / scale - center
+            windows.append(_windows_or_empty(part, window_size, cols, stride))
+        train_df = split[0]
+        out[ticker] = {
+            "train": windows[0],
+            "val": windows[1],
+            "test": windows[2],
+            "scaler_params": {
+                "center": [float(v) for v in center * scale],
+                "scale": [float(v) for v in scale],
+            },
+            "log_volume_base": (
+                float(np.log1p(train_df["Volume"]).mean()) if "Volume" in train_df else 0.0
+            ),
+        }
+    return {"tickers": out, "feature_cols": cols, "feature_set": feature_set}
 
 
 def windows_to_ohlcv(

@@ -135,6 +135,8 @@ class VAECopula(nn.Module):
         self.register_buffer("posterior_mu", torch.empty(0, latent_dim))
         self.register_buffer("posterior_log_var", torch.empty(0, latent_dim))
         self.register_buffer("posterior_regime", torch.empty(0))
+        # Which group (ticker) each stored window came from; empty if trained on one.
+        self.register_buffer("posterior_group", torch.empty(0, dtype=torch.long))
         pf = [list(map(float, f)) for f in (power_features or [])]
         pf = pf if recon_loss == "gaussian" else []
         self.register_buffer(
@@ -385,7 +387,7 @@ class VAECopula(nn.Module):
     ):
         # The stored posteriors are sized by the training set, so adopt the
         # checkpoint's shape before the default (shape-checking) load.
-        names = ("posterior_mu", "posterior_log_var", "posterior_regime")
+        names = ("posterior_mu", "posterior_log_var", "posterior_regime", "posterior_group")
         for name in names:
             key = prefix + name
             if key in state_dict:
@@ -463,6 +465,7 @@ class VAECopula(nn.Module):
         self,
         dataloader: DataLoader,
         device: torch.device = torch.device("cpu"),
+        groups: Optional[Sequence[int]] = None,
     ) -> None:
         """Prepare latent sampling from the aggregate posterior of the training data.
 
@@ -478,6 +481,8 @@ class VAECopula(nn.Module):
         Args:
             dataloader: DataLoader with (training) sequences.
             device: Compute device.
+            groups: Optional group (ticker) index per window, so :meth:`generate` can
+                sample one group. The dataloader must then not shuffle.
         """
         self.eval()
         mus, log_vars, regimes = [], [], []
@@ -491,6 +496,10 @@ class VAECopula(nn.Module):
             if self.regime_driver is not None:
                 regimes.append(self.window_regime(batch).cpu())
         mu, log_var = torch.cat(mus), torch.cat(log_vars)
+        group = torch.as_tensor([] if groups is None else groups, dtype=torch.long)
+        if groups is not None and len(group) != len(mu):
+            raise ValueError(f"{len(group)} groups for {len(mu)} windows.")
+        self.posterior_group = group.to(self.copula_mean.device)
         self.posterior_mu = mu.to(self.copula_mean.device)
         self.posterior_log_var = log_var.to(self.copula_mean.device)
         z = mu + torch.exp(0.5 * log_var) * torch.randn_like(mu)
@@ -528,6 +537,7 @@ class VAECopula(nn.Module):
         temperature: float = 1.0,
         use_copula: bool = True,
         sampler: str = "auto",
+        group: Optional[int] = None,
     ) -> Tensor:
         """Generate synthetic sequences.
 
@@ -550,6 +560,10 @@ class VAECopula(nn.Module):
                 conditioning it leaves the regime alone.
             use_copula: Legacy switch; False forces the prior sampler.
             sampler: "auto", "posterior", "copula" or "prior".
+            group: Reuse only the stored windows of this group (ticker), see
+                :meth:`fit_latent_sampler`. The posterior sampler then takes z and the
+                regime from that group, the prior sampler only the regime. The copula
+                is fitted to all groups together and ignores it.
 
         Returns:
             Synthetic sequences, shape (num_samples, seq_length, input_dim).
@@ -573,12 +587,24 @@ class VAECopula(nn.Module):
         if sampler == "copula" and not bool(self.copula_fitted):
             raise RuntimeError("Copula not fitted; call fit_latent_sampler() first.")
 
+        members = None
+        if group is not None and sampler != "copula":
+            members = torch.nonzero(self.posterior_group.cpu() == group).squeeze(1)
+            if len(members) == 0:
+                raise ValueError(f"No stored training windows for group {group}.")
+
+        def pick(n_stored: int) -> Tensor:
+            """Random indices of stored windows, from ``group`` only if given."""
+            if members is None:
+                return torch.randint(0, n_stored, (num_samples,))
+            return members[torch.randint(0, len(members), (num_samples,))]
+
         regime = None
         if self.regime_driver is not None and sampler != "copula":
             if len(self.posterior_regime) == 0:
                 raise RuntimeError("No stored regimes; call fit_latent_sampler() first.")
         if sampler == "posterior":
-            idx = torch.randint(0, len(self.posterior_mu), (num_samples,))
+            idx = pick(len(self.posterior_mu))
             mu = self.posterior_mu[idx].to(device)
             std = torch.exp(0.5 * self.posterior_log_var[idx]).to(device)
             z = mu + temperature * std * torch.randn_like(mu)
@@ -593,7 +619,7 @@ class VAECopula(nn.Module):
         else:
             z = torch.randn(num_samples, self.latent_dim, device=device) * temperature
             if self.regime_driver is not None:
-                idx = torch.randint(0, len(self.posterior_regime), (num_samples,))
+                idx = pick(len(self.posterior_regime))
                 regime = self.posterior_regime[idx].to(device)
         z = self._condition(z, regime)
         if self.recon_loss != "gaussian":

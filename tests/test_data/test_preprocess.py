@@ -15,6 +15,7 @@ from synfin.data.preprocess import (
     invert_scaling,
     normalize,
     preprocess,
+    preprocess_many,
     train_val_test_split,
     windows_to_ohlcv,
 )
@@ -195,3 +196,81 @@ def test_preprocess_rejects_unknown_feature_columns(sample_df):
     """Regression: a misspelled data.features entry was dropped with only a warning."""
     with pytest.raises(ValueError, match="LogVolRel"):
         preprocess(sample_df, window_size=10, feature_cols=["LogReturn", "LogVolRel"])
+
+
+def _ticker_frame(start="2020-01-01", n=300, vol=0.01, seed=0):
+    rng = np.random.default_rng(seed)
+    close = 100 * np.exp(np.cumsum(rng.standard_normal(n) * vol))
+    open_ = close * np.exp(rng.standard_normal(n) * vol / 3)
+    return pd.DataFrame(
+        {
+            "Open": open_,
+            "High": np.maximum(open_, close) * np.exp(np.abs(rng.standard_normal(n)) * vol / 2),
+            "Low": np.minimum(open_, close) * np.exp(-np.abs(rng.standard_normal(n)) * vol / 2),
+            "Close": close,
+            "Volume": rng.integers(1_000_000, 5_000_000, n).astype(float),
+        },
+        index=pd.date_range(start, periods=n, freq="B"),
+    )
+
+
+def test_preprocess_many_same_dates_match_single_ticker_split():
+    """With equal histories the windows are those of ``preprocess`` in raw units."""
+    frames = {"A": _ticker_frame(), "B": _ticker_frame(vol=0.03, seed=1)}
+    many = preprocess_many(frames, window_size=20)
+    for ticker, df in frames.items():
+        single, multi = preprocess(df, window_size=20), many["tickers"][ticker]
+        for split in ("train", "val", "test"):
+            np.testing.assert_allclose(
+                invert_scaling(multi[split], multi["scaler_params"]),
+                invert_scaling(single[split], single["scaler_params"]),
+                atol=1e-6,
+            )
+        assert multi["log_volume_base"] == single["log_volume_base"]
+
+
+def test_preprocess_many_scaling():
+    """Unit std per ticker, zero mean over all, and raw 0 lands on one value for all."""
+    frames = {"A": _ticker_frame(), "B": _ticker_frame(vol=0.03, seed=1)}
+    many = preprocess_many(frames, window_size=1)
+    trains = [d["train"][:, 0] for d in many["tickers"].values()]
+    for x in trains:
+        np.testing.assert_allclose(x.std(axis=0), 1.0, atol=1e-4)
+    np.testing.assert_allclose(np.concatenate(trains).mean(axis=0), 0.0, atol=1e-4)
+    zeros = [
+        apply_scaling(np.zeros(len(RETURN_FEATURES)), d["scaler_params"])
+        for d in many["tickers"].values()
+    ]
+    np.testing.assert_allclose(zeros[0], zeros[1], rtol=1e-9)
+
+
+def test_preprocess_many_splits_by_date():
+    """A shorter history must not put training rows into another ticker's test period."""
+    long, late = _ticker_frame(n=500), _ticker_frame(start="2020-10-01", n=305, seed=1)
+    # Mark each row with its date so the windows reveal which rows they hold.
+    for df in (long, late):
+        df["Day"] = (df.index - pd.Timestamp("2020-01-01")).days.astype(float)
+    many = preprocess_many({"LONG": long, "LATE": late}, window_size=20, feature_cols=["Day"])
+    days = {
+        split: [
+            invert_scaling(d[split], d["scaler_params"])
+            for d in many["tickers"].values()
+            if len(d[split])
+        ]
+        for split in ("train", "val", "test")
+    }
+    assert len(days["train"]) == 2
+    assert max(w.max() for w in days["train"]) < min(w.min() for w in days["val"]) - 0.5
+    assert max(w.max() for w in days["val"]) < min(w.min() for w in days["test"]) - 0.5
+
+
+def test_preprocess_many_names_the_ticker_without_training_rows():
+    frames = {"OLD": _ticker_frame(n=500), "NEW": _ticker_frame(start="2021-08-02", n=90)}
+    with pytest.raises(ValueError, match="NEW has only"):
+        preprocess_many(frames, window_size=20)
+
+
+def test_preprocess_many_rejects_different_columns():
+    frames = {"A": _ticker_frame(), "B": _ticker_frame(seed=1).drop(columns="Open")}
+    with pytest.raises(ValueError, match="same feature columns"):
+        preprocess_many(frames, window_size=20, feature_set="levels")
