@@ -162,3 +162,15 @@ def test_each_ticker_keeps_its_own_checkpoint(tmp_path):
     for ticker in ("AAA", "BBB"):
         payload = torch.load(tmp_path / "ckpt" / f"vae_copula_{ticker}.pt", weights_only=True)
         assert payload["data"]["ticker"] == ticker
+
+
+@pytest.mark.parametrize("patience,expected_epochs", [(2, 3), (None, 6)])
+def test_early_stopping_patience_setting(tmp_path, patience, expected_epochs):
+    """With a zero learning rate nothing improves after epoch 1, so patience decides the length."""
+    config = _write_config(tmp_path, "diffusion")
+    cfg = yaml.safe_load(config.read_text())
+    cfg["training"].update(epochs=6, lr=0.0, ema_decay=None, early_stopping_patience=patience)
+    config.write_text(yaml.safe_dump(cfg))
+    train.main(["--model", "diffusion", "--config", str(config)])
+    payload = torch.load(tmp_path / "ckpt" / "diffusion_FAKE.pt", weights_only=True)
+    assert len(payload["history"]["val_loss"]) == expected_epochs

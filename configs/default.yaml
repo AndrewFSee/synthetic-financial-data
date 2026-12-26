@@ -44,6 +44,10 @@ training:
   checkpoint_dir: "checkpoints"
   log_dir: "logs"
   use_tensorboard: true
+  # Stop after this many epochs without a new best validation loss (null = never).
+  # The best-validation weights are kept either way. No effect on TimeGAN, which
+  # has no validation objective.
+  early_stopping_patience: null
 
 evaluation:
   output_dir: "reports"
