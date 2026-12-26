@@ -135,7 +135,9 @@ class Trainer:
             train_loader: DataLoader for training data.
             epochs: Number of training epochs.
             val_loader: Optional validation DataLoader.
-            loss_fn: ``(model, batch) -> loss``; defaults to ``model(batch)``.
+            loss_fn: ``(model, batch) -> loss``; defaults to ``model(batch)``. If the
+                loader yields tuples, a custom ``loss_fn`` gets the whole tuple (or its
+                only element); the default uses the first element.
                 ``self.epoch`` holds the current epoch (e.g. for KL annealing).
             log_interval: Log metrics every N epochs.
 
@@ -143,7 +145,9 @@ class Trainer:
             History dictionary with train_loss (and val_loss if validating).
         """
         if loss_fn is None:
-            loss_fn = lambda model, batch: model(batch)  # noqa: E731
+            loss_fn = lambda model, batch: model(  # noqa: E731
+                batch[0] if isinstance(batch, tuple) else batch
+            )
         if val_loader is not None and len(val_loader) == 0:
             val_loader = None
 
@@ -160,9 +164,7 @@ class Trainer:
             self.model.train()
             train_loss = 0.0
             for batch in train_loader:
-                if isinstance(batch, (list, tuple)):
-                    batch = batch[0]
-                batch = batch.to(self.device)
+                batch = self._to_device(batch)
                 self.optimizer.zero_grad()
                 loss = loss_fn(self.model, batch)
                 loss.backward()
@@ -225,6 +227,13 @@ class Trainer:
             self.writer.close()
         return history
 
+    def _to_device(self, batch):
+        """Move a batch to the device; one-element tuples are unwrapped."""
+        if not isinstance(batch, (list, tuple)):
+            return batch.to(self.device)
+        moved = tuple(b.to(self.device) for b in batch)
+        return moved[0] if len(moved) == 1 else moved
+
     def _eval_state_dict(self) -> Dict[str, torch.Tensor]:
         """Weights used for evaluation: the EMA average if enabled."""
         return self.ema.shadow if self.ema is not None else self.model.state_dict()
@@ -244,7 +253,5 @@ class Trainer:
         self.model.eval()
         total = 0.0
         for batch in val_loader:
-            if isinstance(batch, (list, tuple)):
-                batch = batch[0]
-            total += loss_fn(self.model, batch.to(self.device)).item()
+            total += loss_fn(self.model, self._to_device(batch)).item()
         return total / len(val_loader)

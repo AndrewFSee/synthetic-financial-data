@@ -168,11 +168,23 @@ def main(argv=None) -> None:
     val_windows = np.concatenate([d["val"] for d in per_ticker.values()])
     batch_size = train_cfg.get("batch_size", 64)
     num_workers = train_cfg.get("num_workers", 0)
+    # Only the VAE uses the ticker; the other models train on plain windows.
+    with_groups = args.model == "vae_copula" and len(tickers) > 1
+
+    def dataset(windows: np.ndarray, split: str) -> OHLCVDataset:
+        sizes = [len(d[split]) for d in per_ticker.values()]
+        return OHLCVDataset(
+            windows, groups=np.repeat(np.arange(len(sizes)), sizes) if with_groups else None
+        )
+
     train_loader = DataLoader(
-        OHLCVDataset(train_windows), batch_size=batch_size, shuffle=True, num_workers=num_workers
+        dataset(train_windows, "train"),
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
     )
     val_loader = (
-        DataLoader(OHLCVDataset(val_windows), batch_size=batch_size, num_workers=num_workers)
+        DataLoader(dataset(val_windows, "val"), batch_size=batch_size, num_workers=num_workers)
         if len(val_windows)
         else None
     )
@@ -196,6 +208,8 @@ def main(argv=None) -> None:
             per_ticker[tickers[0]]["scaler_params"],  # raw 0 is the same scaled value for all
             lam=cfg["model"].get("wick_lambda"),
         )
+    if with_groups and cfg.get("model", {}).get("ticker_conditioning", False):
+        model_kwargs["num_groups"] = len(tickers)
     model = create_model(args.model, model_kwargs).to(device)
     logger.info("Model: %s (%d parameters)", args.model, sum(p.numel() for p in model.parameters()))
 
@@ -204,7 +218,7 @@ def main(argv=None) -> None:
         history = _train_timegan(model, train_loader, train_cfg, device)
     elif args.model == "vae_copula":
         history = _train_vae(model, train_loader, val_loader, train_cfg, device, log_dir)
-        _fit_latents(model, train_loader, [len(d["train"]) for d in per_ticker.values()], device)
+        model.fit_latent_sampler(train_loader, device=device)
     else:
         history = _train_diffusion(model, train_loader, val_loader, train_cfg, device, log_dir)
 
@@ -274,7 +288,8 @@ def _train_vae(model, train_loader, val_loader, cfg, device, log_dir):
         beta = kl_weight * min(1.0, trainer.epoch / anneal_epochs) if anneal else kl_weight
         if not m.training:
             beta = kl_weight  # validate on the full objective so epochs are comparable
-        return m.negative_elbo(batch, kl_weight=beta)[0]
+        x, group = batch if isinstance(batch, tuple) else (batch, None)
+        return m.negative_elbo(x, kl_weight=beta, group=group)[0]
 
     history = trainer.train(
         train_loader,
@@ -287,16 +302,6 @@ def _train_vae(model, train_loader, val_loader, cfg, device, log_dir):
         train_loader, steps=cfg.get("noise_calibration_steps", 0), device=device
     )
     return history
-
-
-def _fit_latents(model, train_loader, windows_per_ticker, device) -> None:
-    """Fit the VAE's latent samplers, remembering each window's ticker if there are several."""
-    if len(windows_per_ticker) == 1:
-        model.fit_latent_sampler(train_loader, device=device)
-        return
-    groups = np.repeat(np.arange(len(windows_per_ticker)), windows_per_ticker)
-    ordered = DataLoader(train_loader.dataset, batch_size=train_loader.batch_size)
-    model.fit_latent_sampler(ordered, device=device, groups=groups)
 
 
 def _train_timegan(model, train_loader, cfg, device):

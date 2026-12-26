@@ -231,3 +231,34 @@ def test_model_checkpoint_saves_the_best_weights(loaders, tmp_path, ema_decay):
     assert saved["epoch"] == trainer.best_epoch
     for k, v in model.state_dict().items():  # the Trainer restored the best weights
         assert torch.equal(saved["model_state_dict"][k], v), k
+
+
+def test_trainer_passes_groups_to_a_custom_loss():
+    """(window, group) batches reach a custom loss whole; the default loss gets the window."""
+    windows = np.random.default_rng(0).standard_normal((8, 4, 2)).astype(np.float32)
+    loader = DataLoader(OHLCVDataset(windows, groups=[0] * 3 + [1] * 5), batch_size=4)
+
+    class Mean(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(()))
+
+        def forward(self, x):
+            assert x.shape == (4, 4, 2)
+            return (self.w * x).pow(2).mean()
+
+    seen = []
+
+    def loss_fn(model, batch):
+        x, group = batch
+        seen.append(group)
+        return model(x)
+
+    for custom in (loss_fn, None):
+        model = Mean()
+        Trainer(model, torch.optim.SGD(model.parameters(), lr=0.1)).train(
+            loader, epochs=1, val_loader=loader, loss_fn=custom
+        )
+    assert torch.cat(seen).tolist() == ([0] * 3 + [1] * 5) * 2
+    with pytest.raises(ValueError, match="2 groups for 8 windows"):
+        OHLCVDataset(windows, groups=[0, 1])

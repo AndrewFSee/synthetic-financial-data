@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -12,12 +12,14 @@ from torch.utils.data import Dataset
 class OHLCVDataset(Dataset):
     """PyTorch Dataset for sliding-window OHLCV time-series.
 
-    Each item is a tensor of shape (window_size, num_features).
+    Each item is a tensor of shape (window_size, num_features), or a tuple
+    ``(window, group)`` if ``groups`` is given.
 
     Args:
         windows: NumPy array of shape (N, window_size, num_features).
         feature_cols: Names of features (for reference).
         device: Optional device to move tensors to.
+        groups: Optional group (ticker) index per window.
     """
 
     def __init__(
@@ -25,7 +27,11 @@ class OHLCVDataset(Dataset):
         windows: np.ndarray,
         feature_cols: Optional[List[str]] = None,
         device: Optional[torch.device] = None,
+        groups: Optional[Sequence[int]] = None,
     ) -> None:
+        if groups is not None and len(groups) != len(windows):
+            raise ValueError(f"{len(groups)} groups for {len(windows)} windows.")
+        self.groups = None if groups is None else torch.as_tensor(groups, dtype=torch.long)
         self.windows = torch.from_numpy(windows.astype(np.float32))
         self.feature_cols = feature_cols or []
         self.device = device
@@ -33,11 +39,11 @@ class OHLCVDataset(Dataset):
     def __len__(self) -> int:
         return len(self.windows)
 
-    def __getitem__(self, idx: int) -> torch.Tensor:
+    def __getitem__(self, idx: int) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         sample = self.windows[idx]
         if self.device is not None:
             sample = sample.to(self.device)
-        return sample
+        return sample if self.groups is None else (sample, self.groups[idx])
 
     @property
     def num_features(self) -> int:
