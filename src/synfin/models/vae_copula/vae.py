@@ -441,6 +441,7 @@ class VAECopula(nn.Module):
         steps: int = 300,
         lr: float = 1e-2,
         device: torch.device = torch.device("cpu"),
+        chunk_size: int = 8192,
     ) -> Optional[float]:
         """Fit the cross-feature noise parameters to convergence, network frozen.
 
@@ -459,6 +460,9 @@ class VAECopula(nn.Module):
             steps: Optimizer steps.
             lr: Adam learning rate.
             device: Compute device.
+            chunk_size: Windows per forward pass. Each step still uses the gradient
+                over all windows; this only limits memory (45,000 windows at once
+                need over 16 GB).
 
         Returns:
             Final training NLL, or None if the model has no such parameters.
@@ -471,8 +475,10 @@ class VAECopula(nn.Module):
         batches = [_split_batch(b, device) for b in dataloader]
         x = self.to_model_space(torch.cat([b[0] for b in batches]))
         group = torch.cat([b[1] for b in batches]) if batches[0][1] is not None else None
+        chunks = [slice(i, i + chunk_size) for i in range(0, len(x), chunk_size)]
         with torch.no_grad():
-            mu, log_var = self.encode(x, group)
+            encoded = [self.encode(x[c], None if group is None else group[c]) for c in chunks]
+            mu, log_var = (torch.cat(parts) for parts in zip(*encoded))
             regime = self.window_regime(x) if self.regime_driver is not None else None
         trainable = {p: p.requires_grad for p in self.parameters()}
         for p in self.parameters():
@@ -483,15 +489,19 @@ class VAECopula(nn.Module):
         try:
             for _ in range(steps):
                 z = mu + torch.exp(0.5 * log_var) * torch.randn_like(mu)
+                z = self._condition(z, regime, group)
                 optimizer.zero_grad()
-                loss = self.decoder.nll(x, self._condition(z, regime, group))
-                loss.backward()
+                total = 0.0
+                for c in chunks:
+                    loss = self.decoder.nll(x[c], z[c]) * (len(x[c]) / len(x))
+                    loss.backward()
+                    total += loss.detach()
                 optimizer.step()
         finally:
             for p, flag in trainable.items():
                 p.requires_grad_(flag)
-        logger.info("Calibrated cross-feature noise (%d steps): NLL %.4f", steps, loss.item())
-        return loss.item()
+        logger.info("Calibrated cross-feature noise (%d steps): NLL %.4f", steps, float(total))
+        return float(total)
 
     @torch.no_grad()
     def fit_latent_sampler(

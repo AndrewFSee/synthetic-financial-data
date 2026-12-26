@@ -780,3 +780,29 @@ def test_group_conditioning_needs_the_group():
     assert vae.negative_elbo(x, group=torch.tensor([0, 1, 1, 0]))[0].isfinite()
     with pytest.raises(RuntimeError, match="No stored groups"):
         vae.generate(5, sampler="prior")
+
+
+def test_noise_calibration_in_chunks_matches_full_batch():
+    """Regression: large ticker pools ran out of GPU memory in one full-batch pass."""
+    data = torch.randn(50, 10, 3)
+    loader = torch.utils.data.DataLoader(data, batch_size=16)
+    results = []
+    for chunk_size in (8192, 13):
+        torch.manual_seed(0)
+        vae = VAECopula(
+            input_dim=3,
+            hidden_dim=8,
+            latent_dim=3,
+            seq_length=10,
+            num_layers=1,
+            regime_driver=0,
+            magnitude_driver=0,
+            correlated_noise=True,
+        )
+        nll = vae.calibrate_cross_feature_noise(loader, steps=20, chunk_size=chunk_size)
+        results.append((nll, vae.decoder.mix_lower.detach(), vae.decoder.coupling_raw.detach()))
+    assert results[0][1].abs().max() > 0
+    for full, chunked in zip(*results):
+        torch.testing.assert_close(
+            torch.as_tensor(chunked), torch.as_tensor(full), atol=1e-4, rtol=1e-4
+        )
