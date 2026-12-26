@@ -102,6 +102,6 @@ generation:
   # Latent sampler: "posterior" samples the training windows' encoder posteriors
   # (aggregate posterior), reproducing rare regimes such as crash-level volatility
   # at their real frequency; "copula" (Gaussian fit, smooths them away) or "prior".
-  # Note: "posterior" stores each training window's posterior in the checkpoint.
+  # Note: the checkpoint stores each training window's posterior whichever you choose.
   latent_sampler: "posterior"
   temperature: 1.0            # latent spread multiplier
