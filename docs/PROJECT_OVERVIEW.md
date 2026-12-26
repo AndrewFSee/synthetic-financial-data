@@ -14,8 +14,8 @@ Real market data is scarce, sensitive, and biased toward the one history that ac
 That creates four concrete pain points this project addresses:
 
 1. **Privacy / sharing.** Banks and funds can't freely share customer or proprietary trading data.
-   A high-quality *synthetic* dataset preserves the statistical character of the real data without
-   exposing any real record.
+   A good *synthetic* dataset keeps the statistical character of the real data without copying any
+   real record. That has to be checked, not assumed, so the evaluation includes a memorization test.
 2. **Data augmentation.** Deep models for forecasting, trading, or risk are data-hungry, but we
    only have ~250 trading days a year. Synthetic data expands the training set.
 3. **Backtesting & stress testing.** We can generate many *plausible alternative histories* —
@@ -34,54 +34,71 @@ useless for risk work.
 ## What this project does, end to end
 
 ```
- Download real OHLCV          Preprocess                 Train a generative model
- (yfinance: AAPL, ...)   ->   log-returns, scaling,  ->   (TimeGAN / Diffusion /
-                              30-day sliding windows       Diffusion-TS / VAE+Copula)
-                                                                     |
-                                                                     v
- Evaluate realism          Post-process to valid OHLCV       Generate synthetic windows
- (stylized facts, MMD,  <-  (High >= Open/Close, etc.)   <-  (sample from the model)
-  TSTR, privacy)
+ Download real OHLCV        Preprocess                    Train a generative model
+ (yfinance: AAPL, ...)  ->  return features, scaling, ->  (VAE + Copula / Diffusion-TS /
+                            30-day sliding windows         DDPM / TimeGAN)
+                                                                      |
+                                                                      v
+ Evaluate realism           Rebuild valid price bars      Generate synthetic windows
+ (stylized facts, TSTR, <-  (High >= Open/Close, etc.) <- (sample from the model)
+  discriminator, privacy)
 ```
 
 The pipeline is fully scripted: `synfin-download`, `synfin-train`, `synfin-generate`,
 `synfin-evaluate` (plus `scripts/smoke_test.py` to exercise the whole chain on dummy data).
+A model can be trained on one ticker or on several at once.
 
 ## The four models, in one paragraph each
 
-- **TimeGAN** — Two neural nets play a game: a *generator* invents fake sequences and a
-  *discriminator* tries to spot the fakes. Training them against each other pushes the fakes to look
-  real. TimeGAN adds an autoencoder and a "supervisor" so the fakes also respect the *time order* of
-  the data, not just its snapshot statistics.
+- **VAE + Copula** *(recommended default)* — A *variational autoencoder* compresses each 30-day
+  window into a short code and learns to rebuild the window from it. Rebuilding only the average path
+  would give smooth, unrealistic prices, so the model also learns the *noise* around it: fat-tailed
+  shocks, big moves that come in clusters, and features that move together on the same day. It is
+  also told how volatile each window is, so calm and crisis periods both appear about as often as in
+  real data.
 
 - **Diffusion (DDPM)** — Learn to *denoise*. Start from a real sequence, gradually add random noise
-  until it's pure static, and train a network to reverse one step of that process. To generate, you
-  start from pure noise and run the learned denoiser repeatedly until a realistic sequence emerges.
-  This is the same family of method behind modern image generators, and it is currently the
-  state-of-the-art for this problem.
+  until it's pure static, and train a network to reverse that process. To generate, start from pure
+  noise and run the learned denoiser repeatedly until a realistic sequence emerges. This is the same
+  family of method behind modern image generators.
 
-- **Diffusion-TS** *(the SOTA upgrade added here)* — A smarter diffusion model. Instead of a
-  convolutional network, it uses a **Transformer** (better at long-range patterns) and forces its
-  output to decompose into an interpretable **trend + seasonal cycle + residual**. Crucially, it is
-  trained partly in the **frequency domain** (via a Fourier transform), which directly targets the
-  volatility-clustering and slow-decay behaviour that vanilla diffusion under-fits.
+- **Diffusion-TS** — A diffusion model built for time series. It uses a **Transformer** instead of a
+  convolutional network, and builds its output from an interpretable **trend + seasonal cycle +
+  residual**.
 
-- **VAE + Copula** — A *variational autoencoder* compresses each sequence into a small latent code
-  and learns to reconstruct it. A **copula** is then fit on top of those latent codes to capture the
-  dependence structure between features (including fat-tailed joint behaviour via a Student-t
-  copula). Lightweight and fast, with an explicit handle on cross-feature correlation.
+- **TimeGAN** *(baseline only)* — Two neural nets play a game: a *generator* invents fake sequences
+  and a *discriminator* tries to spot the fakes. TimeGAN adds an autoencoder and a "supervisor" so
+  the fakes also respect the *time order* of the data. On daily returns it partly collapses, so it is
+  kept as a reference point.
 
 ## How we know it worked
 
 We don't just eyeball charts. The evaluation suite scores synthetic data on:
-- **Stylized facts** — does it reproduce fat tails, volatility clustering, the leverage effect?
+- **Stylized facts** — does it reproduce fat tails, volatility clustering and the link between volume
+  and volatility? Each gap is compared with the noise expected from a sample of that size.
 - **Distributional distance** — KS tests per feature, and **MMD** (a kernel measure of how far two
   distributions are).
-- **Usefulness (TSTR)** — *Train on Synthetic, Test on Real*: train a downstream classifier purely
-  on synthetic data and see how well it does on real data. A small gap means the synthetic data
-  carries the real signal.
+- **Usefulness (TSTR)** — *Train on Synthetic, Test on Real*: train a classifier purely on synthetic
+  data and see how well it does on real data. A small gap means the synthetic data carries the real
+  signal.
+- **Discrimination** — can a classifier tell real windows from synthetic ones?
 - **Privacy** — nearest-neighbour checks that the model *generalized* rather than *memorized* real
   records.
+
+## What we found
+
+- **The VAE gives the most realistic data overall.** It has the best realism and stylized-facts scores
+  of the four models on Apple's daily data. The two diffusion models fool a neural-network
+  discriminator more often, but a classifier trained on their data does no better than chance on real
+  data. That usefulness test is hard for every model: the VAE comes closest, but still falls short.
+- **One model for many stocks helps when a stock has little history.** For recently listed companies
+  with under about 300 training windows (SNOW, PLTR, ABNB), a model trained on 30 stocks was more
+  realistic than one trained on that stock alone. For stocks with a full ten years of data, a
+  separate model is as good or better.
+- **Realism and privacy pull against each other.** The 30-stock model's samples sit closer to real
+  records. A different sampling method fixes that, but gives milder extremes.
+
+The numbers behind these are in the [README](../README.md).
 
 ---
 
@@ -91,20 +108,21 @@ We don't just eyeball charts. The evaluation suite scores synthetic data on:
 
 ```
 src/synfin/
-  data/          download (yfinance) -> preprocess (log-returns, scaling, windowing) -> Dataset
+  data/          download (yfinance) -> preprocess (return features, scaling, windowing) -> Dataset
   models/
-    timegan/     embedder, recovery, generator, supervisor, discriminator
+    vae_copula/  encoder, decoder with the noise model, Gaussian/Student-t copula
     diffusion/   DDPM: UNet1D denoiser, noise schedules, DDPM/DDIM samplers
     diffusion_ts/ Diffusion-TS: transformer backbone, seasonal-trend decomposition, samplers
-    vae_copula/  encoder, decoder, Gaussian/Student-t copula
-  training/      Trainer (grad clip, EMA, LR schedules, best-val restore), checkpoints, losses
+    timegan/     embedder, recovery, generator, supervisor, discriminator
+    factory.py   build models from configs and rebuild them from checkpoints
+  training/      Trainer (grad clip, EMA, LR schedules, early stopping, best-val restore), checkpoints
+  evaluation/    statistical tests, stylized facts, TSTR, privacy, discriminators, metrics aggregator
   structural_breaks/ labeled structural-break data generator + detector evaluation
   cli/           synfin-download / -train / -generate / -evaluate / -structural-breaks
-  evaluation/    statistical_tests, stylized_facts, tstr, privacy, metrics aggregator
-  constraints/   OHLCV validity post-processing
-  visualization/ candlestick, distributions, correlations, time-series
+  constraints/   optional helpers that repair invalid OHLCV bars
+  visualization/ candlestick, distributions, correlations, time-series, PCA/t-SNE projections
   utils/         config (YAML merge + `defaults:`), device, logging, seed
-configs/         default.yaml + one YAML per model
+configs/         default.yaml + one YAML per model (plus a quick Diffusion-TS run)
 scripts/         thin wrappers around synfin.cli, plus smoke_test
 tests/           pytest suite per module + end-to-end CLI pipeline test
 ```
@@ -113,15 +131,90 @@ Data convention everywhere: tensors are `(batch, seq_len, features)`, default wi
 5 stationary features (LogReturn, OpenGap, HighRange, LowRange, LogVolumeRel) that map back to
 valid OHLCV bars. Rows are split **chronologically** (train→val→test) *before* the scaler is fit
 on training rows only, and each split is windowed separately, so nothing leaks across splits.
+Models predict these features, not prices, so rebuilt bars always satisfy High ≥ Open/Close ≥ Low.
 
-## Model 1 — TimeGAN (Yoon et al., NeurIPS 2019)
+## Model 1 — VAE + Copula (recommended default)
 
-> **Status: baseline only.** On AAPL returns it produces smooth paths, partially
-> collapses and exaggerates the leverage effect (see the README's model comparison).
-> The VAE + Copula model is the recommended default.
+A sequence VAE: an LSTM encoder gives `μ, log σ²`, and an LSTM decoder turns the latent `z` into the
+parameters of an observation model. It is trained on the ELBO, with the KL weight ramped up over the
+first 50 epochs. Most of the design is in the observation model
+([decoder.py](../src/synfin/models/vae_copula/decoder.py)), because daily returns are mostly noise
+and a mean-only decoder produces smooth, far too calm paths:
+
+- **Mean and variance per step and feature**, with AR(1) noise, so persistent features such as
+  relative volume keep their autocorrelation.
+- **Student-t shocks with GARCH(1,1) feedback**: fat tails, and large moves that cluster.
+- **Correlated shocks**: a learned correlation matrix mixes each day's shocks across features. Without
+  it, the return and the overnight gap were uncorrelated in samples (+0.67 in real AAPL data).
+- **Magnitude coupling**: the size of the return shock drives the other features' shocks, so big moves
+  come with high volume.
+- **Regime conditioning**: the decoder also gets each window's log realized volatility, so crash-level
+  windows appear at about their real frequency.
+- **Box-Cox wicks**: the candle wicks are ≥ 0 and heavily skewed, so they are modeled on a transformed
+  scale, with the Jacobian in the likelihood.
+
+The likelihood stays exact, given the regime. After training, the cross-feature noise parameters are
+fitted to convergence with the network frozen.
+
+**Sampling.** There are three latent samplers ([vae.py](../src/synfin/models/vae_copula/vae.py)):
+
+| Sampler | How it draws | Trade-off |
+|---|---|---|
+| `posterior` (default) | Picks a training window and samples its encoder posterior | Most realistic; can sit closer to training data |
+| `copula` | Gaussian or Student-t copula fitted to all training latents | Less memorization; loses extremes and clustering |
+| `prior` | `z ~ N(0, I)`, with the regime of a training window | Same trade-off as `copula` |
+
+The copula was the model's original sampler, hence the name.
+
+## Model 2 — Diffusion / DDPM (Ho et al., NeurIPS 2020)
+
+The forward process adds Gaussian noise on a schedule: `x_t = √ᾱ_t·x_0 + √(1−ᾱ_t)·ε`. By default the
+network predicts the **velocity** `v = √ᾱ_t·ε − √(1−ᾱ_t)·x_0` with an MSE loss. The original
+noise-prediction target is still available, but recovering `x_0` from it divides by `√ᾱ_t`, which is
+near 0 at the last steps and made samples far too dispersed.
+- **Backbone**: `UNet1D` over the time axis, GroupNorm + SiLU, residual blocks, sinusoidal timestep
+  embedding ([unet.py](../src/synfin/models/diffusion/unet.py)).
+- **Schedules**: linear and cosine (Nichol & Dhariwal) with precomputed constants
+  ([noise_schedule.py](../src/synfin/models/diffusion/noise_schedule.py)).
+- **Sampling**: full **DDPM** reverse chain *and* accelerated **DDIM**
+  ([sampler.py](../src/synfin/models/diffusion/sampler.py)).
+
+Single windows are hard to tell from real ones, but volatility clustering is too weak and it fails
+TSTR.
+
+## Model 3 — Diffusion-TS (Yuan & Qiao, ICLR 2024)
+
+Three differences from the DDPM:
+
+1. **Transformer encoder–decoder backbone** instead of a conv U-Net
+   ([transformer_backbone.py](../src/synfin/models/diffusion_ts/transformer_backbone.py)). The
+   diffusion timestep is added at every position, and sinusoidal positional encoding handles order.
+
+2. **x0-prediction via seasonal–trend decomposition**
+   ([decomposition.py](../src/synfin/models/diffusion_ts/decomposition.py)). The network predicts the
+   *clean* signal `x̂_0 = trend + seasonality + residual`, where **trend** is a low-order polynomial in
+   time, **seasonality** is a learned bank of Fourier (sin/cos) harmonics, and **residual** is a free
+   linear projection.
+
+3. **Time + frequency objective**: `L = MSE(x̂_0, x_0) + λ · MSE(rFFT(x̂_0), rFFT(x_0))`, with λ set by
+   `fourier_loss_weight` in [configs/diffusion_ts.yaml](../configs/diffusion_ts.yaml).
+   **Known limitation:** by Parseval's theorem, a squared error on the spectrum is almost the same as a
+   squared error over time, so this term adds little beyond the first one. The paper's own code uses an
+   L1 loss and timestep weights instead.
+
+Sampling reuses the schedule constants but is derived for an **x0-parameterized** model: the DDPM step
+uses the closed-form posterior mean of `q(x_{t-1} | x_t, x̂_0)`, and DDIM recovers the implied noise
+from `x̂_0` before re-noising ([sampler.py](../src/synfin/models/diffusion_ts/sampler.py)).
+
+It has the best stylized facts after the VAE, but fails TSTR and is slow to train.
+
+## Model 4 — TimeGAN (Yoon et al., NeurIPS 2019)
+
+> **Status: baseline only.** On AAPL returns it produces smooth paths, partially collapses and
+> exaggerates the leverage effect (see the README's model comparison).
 
 Five RNN modules operating in a learned latent space: **Embedder** `X→H`, **Recovery** `H→X`,
-**Generator** `Z→Ê`, **Supervisor** (predicts next latent state), **Discriminator** `H→[0,1]`.
+**Generator** `Z→Ê`, **Supervisor** (predicts the next latent state), **Discriminator** `H→[0,1]`.
 Three-phase training:
 1. **Autoencoder** — train Embedder+Recovery to reconstruct (`10·√MSE`).
 2. **Supervised** — train Supervisor to predict `h_t` from `h_{t-1}` in latent space.
@@ -130,64 +223,41 @@ Three-phase training:
    losses; the discriminator is trained against both kinds of fakes (with a `loss > 0.15` guard
    to keep it from overpowering G).
 
-Strength: explicit temporal supervision. Weakness: adversarial training is unstable, and GANs are
-prone to mode collapse — which on financial data shows up as *under-dispersed tails*.
+## Results on real data
 
-## Model 2 — Diffusion / DDPM (Ho et al., NeurIPS 2020)
+AAPL daily, 2015–2024. These are short CPU runs, so treat them as indicative; the
+[README](../README.md) has the full table, other tickers and the caveats.
 
-Forward process adds Gaussian noise on a schedule:
-`q(x_t | x_0) = √(ᾱ_t)·x_0 + √(1−ᾱ_t)·ε`. The network is trained with the simplified objective to
-**predict the noise** ε:  `L = E_t,ε ‖ε − ε_θ(x_t, t)‖²`. Implementation details:
-- **Backbone**: `UNet1D` over the time axis, GroupNorm + SiLU, residual blocks, sinusoidal timestep
-  embedding ([unet.py](../src/synfin/models/diffusion/unet.py)).
-- **Schedules**: linear and cosine (Nichol & Dhariwal) with precomputed constants
-  ([noise_schedule.py](../src/synfin/models/diffusion/noise_schedule.py)).
-- **Sampling**: full **DDPM** reverse chain *and* accelerated **DDIM**
-  ([sampler.py](../src/synfin/models/diffusion/sampler.py)).
+| | VAE + Copula | DDPM | Diffusion-TS | TimeGAN |
+|---|---|---|---|---|
+| Realism score | **0.820** | 0.750 | 0.729 | 0.456 |
+| Stylized-facts score | **0.875** | 0.611 | 0.751 | 0.196 |
+| Discriminative score (1 = indistinguishable) | 0.883 | **1.000** | 0.719 | 0.000 |
+| TSTR gap in standard errors (0 is best) | **3.1** | 5.1 | 4.3 | 4.8 |
 
-This is the strongest of the three original models — diffusion avoids the adversarial instability of
-GANs and the blurry reconstructions of VAEs — but it operates on **raw windows with a conv backbone**,
-which is a generation behind the current literature.
+No model passes TSTR on AAPL: even the VAE's gap is about 3 standard errors.
 
-## Model 3 — Diffusion-TS (the SOTA upgrade) — Yuan & Qiao, ICLR 2024
+## Training on several tickers
 
-Added in `src/synfin/models/diffusion_ts/`. Three differences from the vanilla DDPM, each targeting a
-known weakness for financial data:
+`synfin-train --tickers A B C` trains one model on the windows of every ticker listed:
 
-1. **Transformer encoder–decoder backbone** instead of a conv U-Net
-   ([transformer_backbone.py](../src/synfin/models/diffusion_ts/transformer_backbone.py)).
-   Self-attention models long-range dependence across the window better than fixed-width
-   convolutions. The diffusion timestep is injected as an additive conditioning signal at every
-   position; sinusoidal positional encoding handles sequence order.
+- **The split is by date**, shared by all tickers. Splitting each ticker by its own row count could put
+  one ticker's training rows in another's test period, and stocks move together.
+- **Each ticker is scaled by its own volatility**, with a shared center, so raw 0 maps to the same
+  scaled value for all of them. The wick transform needs that.
+- **The VAE gets the ticker as an input** to its encoder and decoder, and by default samples only from
+  that ticker's training windows. The other models don't know the ticker.
+- **Each window covers one ticker**, so the model doesn't learn how stocks move together.
 
-2. **x0-prediction via interpretable seasonal–trend decomposition**
-   ([decomposition.py](../src/synfin/models/diffusion_ts/decomposition.py)). The network predicts the
-   *clean* signal `x̂_0 = trend + seasonality + residual`, where **trend** is a low-order polynomial
-   in time, **seasonality** is a learned bank of Fourier (sin/cos) harmonics, and **residual** is a
-   free linear projection. Predicting `x_0` (not ε) is what makes the frequency loss below
-   well-defined, and the decomposition makes the generator interpretable.
+VAE, one model per ticker against one model trained on 30 tickers (mean of 3 seeds):
 
-3. **Combined time + frequency objective.**
-   `L = MSE(x̂_0, x_0) + λ · MSE(rFFT(x̂_0), rFFT(x_0))`. The Fourier term compares the real-FFT
-   spectra (real *and* imaginary parts, i.e. amplitude and phase) along the time axis, directly
-   penalizing mismatch in the frequency structure that underlies **volatility clustering** and the
-   **slow decay of autocorrelations** — exactly the stylized facts a pure time-domain MSE tends to
-   wash out. λ is `fourier_loss_weight` in [configs/diffusion_ts.yaml](../configs/diffusion_ts.yaml).
+| | Realism, own model | Realism, shared model | Memorization, own | Memorization, shared |
+|---|---|---|---|---|
+| 5 short histories (221–622 training windows) | 0.865 | **0.918** | 1.3% | 4.2% |
+| 8 full histories (1,717 training windows) | **0.917** | 0.910 | 4.0% | 8.0% |
 
-Sampling reuses the schedule constants but is re-derived for an **x0-parameterized** model: the DDPM
-step uses the closed-form posterior mean `q(x_{t-1} | x_t, x̂_0)`, and DDIM recovers the implied
-noise from `x̂_0` before re-noising ([sampler.py](../src/synfin/models/diffusion_ts/sampler.py)). The
-public API (`q_sample`, `training_loss`, `forward`, `sample`) matches the vanilla diffusion model, so
-it drops straight into the existing `Trainer` and CLI scripts.
-
-## Model 4 — VAE + Copula
-
-A sequence VAE (LSTM/GRU encoder→`μ, logσ²`, reparameterize, RNN decoder) trained on the ELBO
-`recon_loss + β·KL`, with optional **β-annealing** to avoid posterior collapse. At generation time a
-**copula** (Gaussian via Cholesky, or **Student-t** for heavier joint tails) is fit on the latent
-codes to inject realistic cross-feature dependence before decoding. Cheapest to train and the only
-model with an *explicit, inspectable* dependence structure — useful when correlation fidelity matters
-more than marginal sharpness.
+About 5% is expected without memorization. With full histories, the shared model also fits held-out
+data worse in every run.
 
 ## Evaluation methodology (and why each metric matters for finance)
 
@@ -197,27 +267,36 @@ more than marginal sharpness.
 |---|---|---|
 | **KS statistic** (per feature, one timestep per window) | Marginal distribution match | Basic distributional fidelity |
 | **MMD²** (RBF, median-heuristic bandwidth) | Joint window distribution distance | Single scalar for overall closeness |
-| **ACF comparison** (pooled within windows) | Autocorrelation at multiple lags | Volatility clustering lives in the ACF of |returns| |
-| **Stylized facts** (on unscaled returns) | Fat tails, vol clustering, leverage, volume–volatility | The financial fingerprint a model must reproduce |
-| **TSTR** (next-step volatility task) | Train-on-synthetic / test-on-real AUC gap | Proves the synthetic data is *useful*, not just close |
-| **Privacy** (d1/d2 memorization rate, vs. an unseen real holdout) | Whether samples sit on one specific training record | Guards against the model copying real records |
-| **Collapse diagnostics** (spread, nearest-record coverage) | Too little spread, or too few distinct regions covered | Separates mode collapse from memorization, which raw distances confuse |
-| **Discriminative score** | CV AUC of a real-vs-synthetic classifier on window dynamics | The only check that catches i.i.d. noise with the right moments |
+| **TSTR** (next-step volatility task) | Train-on-synthetic / test-on-real AUC gap, in bootstrap standard errors | Shows whether the synthetic data is *useful*, not just close |
+| **Privacy** (d1/d2 memorization rate, vs. an unseen real holdout) | Whether samples sit on one specific training record | Guards against copying real records |
+| **Discriminative score** | Cross-validated AUC of a real-vs-synthetic classifier on window dynamics | Catches i.i.d. noise with the right moments |
+| **Stylized-facts score** (on unscaled returns) | Tails, clustering, regime spread and volume–volatility, each judged against its sampling noise | The financial fingerprint a model must reproduce |
 
-Columns are located by name, distance metrics use real-standardized features, and the five
-components (`1 − KS`, `1 − √MMD²`, TSTR gap score, privacy, discriminative) roll up into
-`realism_score ∈ [0,1]`. The report also carries a privacy verdict: `ok`, `collapse` or
-`memorization`.
+These six components average into `realism_score ∈ [0,1]`. Columns are located by name, and distance
+metrics use real-standardized features. The report also includes, outside the score:
 
-## SOTA landscape — what we have vs. what's next
+- **ACF comparison**, the leverage effect and size-matched extreme moves.
+- **Collapse diagnostics** (spread, nearest-record coverage), which separate mode collapse from
+  memorization, and a verdict: `ok`, `collapse` or `memorization`.
+- **Post-hoc LSTM scores** from the TimeGAN paper (`--rnn-metrics`) and PCA/t-SNE plots
+  (`--plot-projections`).
 
-Diffusion is now the consensus SOTA family for this problem, beating GANs (instability, mode
-collapse / thin tails) and VAEs (blurry reconstructions). Where the frontier currently sits:
+## Structural-break datasets
+
+`synfin.structural_breaks` is a separate generator for testing change-point detectors. It produces
+labeled return series (AR-GARCH with Student-t shocks) whose mean, variance, autocorrelation, tails or
+clustering changes at a known point, in the file layouts of the ADIA Lab competitions. The README covers
+its calibration and a test with a real competition detector.
+
+## Related work and next steps
+
+Much recent research on this problem uses diffusion models. In this project, though, a VAE with an
+explicit financial noise model scores higher than either diffusion model. Work to compare with:
 
 - **Diffusion-TS** (ICLR 2024) — interpretable transformer diffusion with a Fourier objective.
-  *Implemented here* as the SOTA-tier model. — https://arxiv.org/abs/2403.01742
-- **Financial diffusion with stylized-fact focus** (Quant. Finance 2025) — wavelet-image DDPMs that
-  explicitly reproduce fat tails and U-shaped intraday volume. — https://arxiv.org/abs/2410.18897
+  *Implemented here*, with the loss caveat above. — https://arxiv.org/abs/2403.01742
+- **Wavelet-image DDPMs** (Takahashi & Mizuno, 2024) — turn price, volume and spread series into images
+  with a wavelet transform, aiming at fat tails, clustering and seasonality. — https://arxiv.org/abs/2410.18897
 - **CoFinDiff** (IJCAI 2025) — *controllable* diffusion: condition generation on a target trend or
   volatility. A natural next step for scenario / stress generation. — https://www.ijcai.org/proceedings/2025/1040
 - **GBM-noise diffusion** (2025) — inject noise *proportional to price* (geometric Brownian motion)
@@ -227,21 +306,27 @@ collapse / thin tails) and VAEs (blurry reconstructions). Where the frontier cur
   principled feature map for time series, turning the GAN min-max into supervised learning. —
   https://onlinelibrary.wiley.com/doi/abs/10.1111/mafi.12423
 
-**Honest positioning:** the repo now spans GAN, VAE, and *two* diffusion tiers (vanilla DDPM and
-Diffusion-TS). The clearest next increments are **conditional generation** (CoFinDiff-style controls
-for stress scenarios) and **price-proportional / GBM noise** to push stylized-fact fidelity further.
+**Next steps for this repo:**
+- **Controllable generation** (CoFinDiff-style). The VAE already conditions on volatility and ticker,
+  but the volatility comes from training windows and can't be chosen by the user.
+- **The Diffusion-TS loss**: match the paper's code, then retrain and re-evaluate.
+- **Joint generation of several tickers**, so that synthetic stocks move together.
 
 ## How to run
 
 ```bash
 pip install -e ".[dev]"                 # CPU-only torch is plenty: --index-url .../whl/cpu
-pytest -q                               # unit tests (shape/correctness) for every module
-python scripts/smoke_test.py            # end-to-end train->generate->evaluate on dummy data
+pytest -q                               # unit tests plus the end-to-end CLI pipeline
+python scripts/smoke_test.py            # train->generate->evaluate on dummy data
 
 # Real-data path (needs network):
 synfin-download --tickers AAPL MSFT --start 2015-01-01 --end 2024-12-31
-synfin-train    --model diffusion_ts --ticker AAPL
-synfin-generate --checkpoint checkpoints/diffusion_ts_AAPL.pt
+synfin-train    --model vae_copula --ticker AAPL
+synfin-generate --checkpoint checkpoints/vae_copula_AAPL.pt
 synfin-evaluate --real-data data/processed/AAPL_windows.npz \
-                --synthetic-data data/synthetic/diffusion_ts_AAPL.npz
+                --synthetic-data data/synthetic/vae_copula_AAPL.npz
+
+# One model for several tickers:
+synfin-train    --model vae_copula --tickers AAPL MSFT
+synfin-generate --checkpoint checkpoints/vae_copula_AAPL+MSFT.pt
 ```
