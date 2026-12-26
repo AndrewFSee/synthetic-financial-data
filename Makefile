@@ -21,7 +21,7 @@ help:
 	@echo "  download           Download OHLCV data (tickers/dates from configs/default.yaml)"
 	@echo "  train              Train MODEL on TICKER (default: $(MODEL) on $(TICKER))"
 	@echo "  train-timegan / train-diffusion / train-diffusion-ts / train-vae"
-	@echo "  generate           Sample NUM_SAMPLES windows from checkpoints/MODEL.pt"
+	@echo "  generate           Sample NUM_SAMPLES windows from checkpoints/MODEL_TICKER.pt"
 	@echo "  evaluate           Compare the generated windows with TICKER's real windows"
 	@echo "  pipeline           train -> generate -> evaluate for MODEL on TICKER"
 	@echo "  structural-breaks  Generate labeled structural-break datasets (ADIA formats)"
@@ -58,7 +58,7 @@ train-vae:
 
 generate:
 	$(PYTHON) scripts/generate.py \
-		--checkpoint $(CHECKPOINT_DIR)/$(MODEL).pt \
+		--checkpoint $(CHECKPOINT_DIR)/$(MODEL)_$(TICKER).pt \
 		--num-samples $(NUM_SAMPLES)
 
 evaluate:

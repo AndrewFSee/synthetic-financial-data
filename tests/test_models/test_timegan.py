@@ -75,3 +75,20 @@ def test_timegan_lstm():
     model = TimeGAN(input_dim=5, hidden_dim=16, num_layers=2, rnn_type="lstm")
     samples = model.generate(num_samples=4, seq_length=10)
     assert samples.shape == (4, 10, 5)
+
+
+def test_timegan_joint_training_survives_a_batch_of_one():
+    """Regression: a final batch with one window made the moment loss, then all weights, NaN."""
+    torch.manual_seed(0)
+    model = TimeGAN(input_dim=5, hidden_dim=8, num_layers=1)
+    loader = torch.utils.data.DataLoader(torch.randn(9, 6, 5), batch_size=4)  # 4 + 4 + 1
+    adam = torch.optim.Adam
+    history = model.train_joint(
+        loader,
+        adam([*model.generator.parameters(), *model.supervisor.parameters()]),
+        adam(model.discriminator.parameters()),
+        adam([*model.embedder.parameters(), *model.recovery.parameters()]),
+        epochs=2,
+    )
+    assert torch.isfinite(torch.tensor(history["g_loss"])).all()
+    assert torch.isfinite(model.generate(3, 6)).all()

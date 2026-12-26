@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict
+from typing import Dict, List
 
 import torch
 from torch import Tensor
@@ -43,6 +43,25 @@ def cosine_beta_schedule(num_timesteps: int, s: float = 0.008) -> Tensor:
     alpha_bar = alpha_bar / alpha_bar[0]
     betas = 1 - (alpha_bar[1:] / alpha_bar[:-1])
     return torch.clamp(betas, min=0.0, max=0.999)
+
+
+def ddim_timesteps(num_timesteps: int, num_steps: int) -> List[int]:
+    """Evenly spaced, strictly decreasing DDIM timesteps that always end at t = 0.
+
+    Ending at 0 matters: the last DDIM step jumps to the predicted clean signal, and
+    doing that from a noisy t gives samples with too little spread.
+
+    Args:
+        num_timesteps: Total number of diffusion steps T.
+        num_steps: Requested number of sampling steps (capped at T).
+
+    Returns:
+        ``min(num_steps, T)`` timestep indices, largest first.
+    """
+    if num_steps < 1:
+        raise ValueError(f"DDIM needs at least 1 step, got {num_steps}.")
+    n = min(num_steps, num_timesteps)
+    return [i * num_timesteps // n for i in reversed(range(n))]
 
 
 def compute_schedule_constants(betas: Tensor) -> Dict[str, Tensor]:

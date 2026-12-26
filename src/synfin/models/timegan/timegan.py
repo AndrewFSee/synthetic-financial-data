@@ -239,10 +239,12 @@ class TimeGAN(nn.Module):
                 y_fake_e = self.discriminator(e_hat)
                 g_loss_u_e = bce(y_fake_e, torch.ones_like(y_fake_e))
 
-                # Moments matching
-                g_loss_v1 = torch.mean(
-                    torch.abs(torch.sqrt(h_hat.var(dim=0) + 1e-6) - torch.sqrt(h.var(dim=0) + 1e-6))
-                )
+                # Moments matching. Biased variances, as in the paper's code: the unbiased
+                # one is NaN when the last batch holds a single window, which would turn
+                # every weight into NaN.
+                std_hat = torch.sqrt(h_hat.var(dim=0, unbiased=False) + 1e-6)
+                std_real = torch.sqrt(h.var(dim=0, unbiased=False) + 1e-6)
+                g_loss_v1 = torch.mean(torch.abs(std_hat - std_real))
                 g_loss_v2 = torch.mean(torch.abs(h_hat.mean(dim=0) - h.mean(dim=0)))
                 g_loss = (
                     g_loss_u

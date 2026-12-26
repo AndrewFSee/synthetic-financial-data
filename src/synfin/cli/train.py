@@ -2,7 +2,7 @@
 
 Outputs:
     <processed_dir>/<TICKER>_windows.npz   scaled train/val/test windows + scaler + feature names
-    <checkpoint_dir>/<model>.pt            self-describing checkpoint (synfin.training.checkpoint)
+    <checkpoint_dir>/<model>_<TICKER>.pt   self-describing checkpoint (synfin.training.checkpoint)
 
 For models trained with a validation split the checkpoint holds the weights
 with the lowest validation loss (EMA weights when EMA is enabled); TimeGAN has
@@ -121,7 +121,7 @@ def main(argv=None) -> None:
 
     try:
         data = prepare_data(cfg, ticker)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         logger.error("%s", exc)
         sys.exit(1)
 
@@ -167,7 +167,7 @@ def main(argv=None) -> None:
         history = _train_diffusion(model, train_loader, val_loader, train_cfg, device, log_dir)
 
     save_checkpoint(
-        checkpoint_dir / f"{args.model}.pt",
+        checkpoint_dir / f"{args.model}_{ticker}.pt",
         model,
         model_name=args.model,
         model_kwargs=model_kwargs,

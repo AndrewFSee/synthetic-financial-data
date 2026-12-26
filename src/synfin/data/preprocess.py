@@ -316,7 +316,7 @@ def preprocess(
         window_size: Length of each sliding window.
         normalization: "zscore" or "minmax".
         feature_cols: Explicit feature columns; defaults to the ``feature_set``
-            columns plus any indicator columns.
+            columns plus any indicator columns. Unknown names raise ``ValueError``.
         train_ratio: Fraction of rows for training.
         val_ratio: Fraction of rows for validation (the rest is test).
         stride: Window stride.
@@ -342,7 +342,14 @@ def preprocess(
     if indicators:
         df = add_indicator_features(df, indicators)
 
-    if feature_cols is None:
+    if feature_cols is not None:
+        unknown = [c for c in feature_cols if c not in df.columns]
+        if unknown:
+            raise ValueError(
+                f"Unknown feature columns {unknown} for feature_set {feature_set!r}; "
+                f"available: {list(df.columns)}."
+            )
+    else:
         feature_cols = list(FEATURE_SETS[feature_set])
         feature_cols += [INDICATOR_COLUMNS[i] for i in indicators]
     missing = [c for c in feature_cols if c not in df.columns]

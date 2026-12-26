@@ -202,7 +202,7 @@ Each step consumes the previous step's output. `make pipeline MODEL=<model> TICK
 synfin-download --tickers AAPL MSFT        # defaults come from configs/default.yaml
 ```
 
-Writes `data/raw/<TICKER>_1d.parquet`.
+Writes `data/raw/<TICKER>_1d.parquet` (or `.csv` with `--format csv`; training reads either). The command exits with an error if any ticker can't be downloaded.
 
 ### 2. Train a model
 
@@ -213,20 +213,20 @@ synfin-train --model diffusion_ts --config configs/diffusion_ts_quick.yaml --tic
 
 Writes:
 - `data/processed/<TICKER>_windows.npz`: the scaled train/val/test windows, plus the scaler and feature names.
-- `checkpoints/<model>.pt`: a self-describing checkpoint with the architecture, config, feature names and scaler.
+- `checkpoints/<model>_<TICKER>.pt`: a self-describing checkpoint with the architecture, config, feature names and scaler.
 
 For models with a validation split, the checkpoint holds the best-validation weights (EMA weights when `ema_decay` is set).
 
 ### 3. Generate synthetic data
 
 ```bash
-synfin-generate --checkpoint checkpoints/vae_copula.pt --num-samples 1000
+synfin-generate --checkpoint checkpoints/vae_copula_AAPL.pt --num-samples 1000
 ```
 
 The model is rebuilt from the checkpoint and its samples are un-scaled to the original feature units. Output goes to `data/synthetic/<model>_<TICKER>.npz` with:
 - `windows`: generated feature windows
 - `feature_names`
-- `ohlcv`: valid OHLCV bars rebuilt from the generated returns
+- `ohlcv`: valid OHLCV bars rebuilt from the generated returns (needs all five `returns` features)
 
 Diffusion sampling and VAE copula/temperature settings come from the config's `generation:` section and can be overridden with flags.
 
@@ -415,7 +415,7 @@ python scripts/smoke_test.py                 # all four models on dummy data
 | `make install` / `make install-dev` | Install the package (with dev extras) |
 | `make download` | Download `TICKER` |
 | `make train` | Train `MODEL` on `TICKER` (also `train-timegan`, `train-diffusion`, `train-diffusion-ts`, `train-vae`) |
-| `make generate` | Sample from `checkpoints/MODEL.pt` |
+| `make generate` | Sample from `checkpoints/MODEL_TICKER.pt` |
 | `make evaluate` | Evaluate the generated windows against `TICKER`'s real windows |
 | `make pipeline` | train → generate → evaluate |
 | `make structural-breaks` | Generate offline + real-time structural-break datasets |

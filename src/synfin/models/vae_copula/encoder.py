@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch.nn as nn
 from torch import Tensor
 
+from synfin.models.rnn import make_rnn
+
 
 class Encoder(nn.Module):
     """Recurrent VAE encoder.
@@ -31,13 +33,7 @@ class Encoder(nn.Module):
     ) -> None:
         super().__init__()
         rnn_cls = nn.LSTM if rnn_type.lower() == "lstm" else nn.GRU
-        self.rnn = rnn_cls(
-            input_size=input_dim,
-            hidden_size=hidden_dim,
-            num_layers=num_layers,
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0.0,
-        )
+        self.rnn = make_rnn(rnn_cls, input_dim, hidden_dim, num_layers, dropout)
         self.fc_mu = nn.Linear(hidden_dim, latent_dim)
         self.fc_log_var = nn.Linear(hidden_dim, latent_dim)
         self.rnn_type = rnn_type.lower()

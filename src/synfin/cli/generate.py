@@ -4,7 +4,8 @@ The model is rebuilt from the checkpoint's stored constructor kwargs, samples
 are mapped back to original feature units with the stored scaler, and the
 result is written as ``<output-dir>/<model>_<TICKER>.npz`` with keys
 ``windows`` (N, seq_len, F), ``feature_names`` and, for the ``returns``
-feature set, ``ohlcv`` (N, seq_len, 5) rebuilt bars.
+feature set, ``ohlcv`` (N, seq_len, 5) rebuilt bars (skipped if ``data.features``
+left out a column they need).
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from synfin.data.preprocess import invert_scaling, windows_to_ohlcv
+from synfin.data.preprocess import RETURN_FEATURES, invert_scaling, windows_to_ohlcv
 from synfin.training.checkpoint import load_checkpoint
 from synfin.utils.device import get_device
 from synfin.utils.logging import setup_logging
@@ -114,9 +115,13 @@ def main(argv=None) -> None:
             if col in feature_names:
                 i = feature_names.index(col)
                 windows[..., i] = np.clip(windows[..., i], 0.0, None)
-        out["ohlcv"] = windows_to_ohlcv(
-            windows, feature_names, log_volume_base=data.get("log_volume_base", 0.0)
-        ).astype(np.float32)
+        missing = [c for c in RETURN_FEATURES if c not in feature_names]
+        if missing:
+            logger.warning("Not writing 'ohlcv' bars: the model was trained without %s.", missing)
+        else:
+            out["ohlcv"] = windows_to_ohlcv(
+                windows, feature_names, log_volume_base=data.get("log_volume_base", 0.0)
+            ).astype(np.float32)
 
     data_cfg = payload["config"].get("data", {})
     output_dir = Path(args.output_dir or data_cfg.get("synthetic_dir", "data/synthetic"))

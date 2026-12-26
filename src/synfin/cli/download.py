@@ -2,12 +2,14 @@
 
 Defaults for tickers, dates, interval and output directory come from the
 ``data:`` section of ``--config`` (``configs/default.yaml``); flags override.
+Exits with status 1 if any ticker could not be downloaded.
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from pathlib import Path
 
 from synfin.data.download import download_ohlcv
@@ -52,6 +54,10 @@ def main(argv=None) -> None:
     logger.info("Downloaded data for %d tickers:", len(results))
     for ticker, df in results.items():
         logger.info("  %s: %d rows, %s to %s", ticker, len(df), df.index[0], df.index[-1])
+    failed = [t for t in tickers if t not in results]
+    if failed:
+        logger.error("No data downloaded for: %s", ", ".join(failed))
+        sys.exit(1)
 
 
 if __name__ == "__main__":

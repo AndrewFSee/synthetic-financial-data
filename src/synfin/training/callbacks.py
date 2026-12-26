@@ -1,4 +1,10 @@
-"""Training callbacks: checkpointing, early stopping, logging."""
+"""Training callbacks: checkpointing, early stopping, logging.
+
+:class:`~synfin.training.trainer.Trainer` runs each callback after every epoch. One
+with an ``on_epoch_end(trainer, epoch, metrics)`` method gets the trainer as well (to
+reach the model); any other is called as ``callback(epoch, metrics)``. Training stops
+once a callback's ``should_stop`` is true.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +25,8 @@ class EarlyStopping:
         patience: Number of epochs to wait before stopping.
         min_delta: Minimum change to qualify as improvement.
         mode: "min" (lower is better) or "max" (higher is better).
+        monitor: Metric to watch when run by the Trainer. ``"val_loss"`` falls back
+            to the training loss if there is no validation set.
     """
 
     def __init__(
@@ -26,10 +34,12 @@ class EarlyStopping:
         patience: int = 20,
         min_delta: float = 1e-4,
         mode: str = "min",
+        monitor: str = "val_loss",
     ) -> None:
         self.patience = patience
         self.min_delta = min_delta
         self.mode = mode
+        self.monitor = monitor
         self.best_value: Optional[float] = None
         self.counter = 0
         self.should_stop = False
@@ -64,6 +74,14 @@ class EarlyStopping:
                 return True
 
         return False
+
+    def on_epoch_end(self, trainer, epoch: int, metrics: Dict[str, float]) -> None:
+        """Trainer hook: update from the monitored metric."""
+        fallback = metrics.get("loss") if self.monitor == "val_loss" else None
+        value = metrics.get(self.monitor, fallback)
+        if value is None:
+            raise KeyError(f"EarlyStopping: no metric {self.monitor!r} in {sorted(metrics)}.")
+        self(value)
 
     def reset(self) -> None:
         """Reset the callback state."""
@@ -152,6 +170,14 @@ class ModelCheckpoint:
             return path
 
         return None
+
+    def on_epoch_end(self, trainer, epoch: int, metrics: Dict[str, float]) -> None:
+        """Trainer hook: save the weights that were validated (the EMA ones if enabled)."""
+        if trainer.ema is not None:
+            with trainer.ema.swapped_in(trainer.model):
+                self(trainer.model, epoch, metrics)
+        else:
+            self(trainer.model, epoch, metrics)
 
 
 class LoggingCallback:

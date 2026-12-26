@@ -75,7 +75,8 @@ class Trainer:
         device: Compute device.
         log_dir: Directory for TensorBoard logs.
         use_tensorboard: Whether to enable TensorBoard logging.
-        callbacks: Callables ``(epoch, metrics) -> None`` run after each epoch.
+        callbacks: Run after each epoch: callables ``(epoch, metrics) -> None`` or
+            objects with ``on_epoch_end`` (see :mod:`synfin.training.callbacks`).
         grad_clip: Max gradient norm (None/0 disables clipping).
         ema_decay: EMA decay (None/0 disables EMA).
         scheduler: Optional LR scheduler.
@@ -150,6 +151,9 @@ class Trainer:
         if val_loader:
             history["val_loss"] = []
         best_state: Optional[Dict[str, torch.Tensor]] = None
+        for cb in self.callbacks:
+            if hasattr(cb, "reset"):  # e.g. an EarlyStopping that ended a previous run
+                cb.reset()
 
         for epoch in range(epochs):
             self.epoch = epoch
@@ -194,13 +198,18 @@ class Trainer:
                 for k, v in metrics.items():
                     self.writer.add_scalar(k, v, epoch)
             for cb in self.callbacks:
-                cb(epoch, metrics)
+                if hasattr(cb, "on_epoch_end"):
+                    cb.on_epoch_end(self, epoch, metrics)
+                else:
+                    cb(epoch, metrics)
             if (epoch + 1) % log_interval == 0:
                 logger.info(
                     "Epoch %d/%d  " + "  ".join(f"{k}={v:.4g}" for k, v in metrics.items()),
                     epoch + 1,
                     epochs,
                 )
+            if any(getattr(cb, "should_stop", False) for cb in self.callbacks):
+                break
 
         if self.restore_best and best_state is not None:
             self.model.load_state_dict(best_state)

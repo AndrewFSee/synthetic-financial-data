@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch.nn as nn
 from torch import Tensor
 
+from synfin.models.rnn import make_rnn
+
 
 class Discriminator(nn.Module):
     """GRU/LSTM-based discriminator network.
@@ -27,13 +29,7 @@ class Discriminator(nn.Module):
     ) -> None:
         super().__init__()
         rnn_cls = nn.GRU if rnn_type.lower() == "gru" else nn.LSTM
-        self.rnn = rnn_cls(
-            input_size=hidden_dim,
-            hidden_size=hidden_dim,
-            num_layers=num_layers,
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0.0,
-        )
+        self.rnn = make_rnn(rnn_cls, hidden_dim, hidden_dim, num_layers, dropout)
         self.proj = nn.Linear(hidden_dim, 1)
 
     def forward(self, h: Tensor) -> Tensor:

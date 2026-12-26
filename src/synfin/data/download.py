@@ -96,7 +96,7 @@ def load_ohlcv(
     ticker: str,
     interval: str = "1d",
     data_dir: Union[str, Path] = "data/raw",
-    file_format: str = "parquet",
+    file_format: Optional[str] = None,
 ) -> Optional[pd.DataFrame]:
     """Load previously downloaded OHLCV data from disk.
 
@@ -104,19 +104,21 @@ def load_ohlcv(
         ticker: Ticker symbol.
         interval: Data interval.
         data_dir: Directory containing raw data.
-        file_format: File format ("parquet" or "csv").
+        file_format: "parquet" or "csv"; None (default) loads whichever exists, the
+            most recently written one if both do.
 
     Returns:
         DataFrame with OHLCV data, or None if file not found.
     """
     data_dir = Path(data_dir)
-    filename = f"{ticker}_{interval}.{file_format}"
-    filepath = data_dir / filename
-
-    if not filepath.exists():
-        logger.warning("Data file not found: %s", filepath)
+    formats = [file_format] if file_format else ["parquet", "csv"]
+    paths = [data_dir / f"{ticker}_{interval}.{fmt}" for fmt in formats]
+    found = [p for p in paths if p.exists()]
+    if not found:
+        logger.warning("Data file not found: %s", " or ".join(str(p) for p in paths))
         return None
 
-    if file_format == "parquet":
+    filepath = max(found, key=lambda p: p.stat().st_mtime)
+    if filepath.suffix == ".parquet":
         return pd.read_parquet(filepath)
     return pd.read_csv(filepath, index_col="Date", parse_dates=True)

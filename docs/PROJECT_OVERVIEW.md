@@ -241,7 +241,7 @@ python scripts/smoke_test.py            # end-to-end train->generate->evaluate o
 # Real-data path (needs network):
 synfin-download --tickers AAPL MSFT --start 2015-01-01 --end 2024-12-31
 synfin-train    --model diffusion_ts --ticker AAPL
-synfin-generate --checkpoint checkpoints/diffusion_ts.pt
+synfin-generate --checkpoint checkpoints/diffusion_ts_AAPL.pt
 synfin-evaluate --real-data data/processed/AAPL_windows.npz \
                 --synthetic-data data/synthetic/diffusion_ts_AAPL.npz
 ```
