@@ -10,6 +10,7 @@ import yaml
 
 from synfin.cli import evaluate, generate, train
 from synfin.models.factory import MODEL_NAMES
+from synfin.training.checkpoint import load_checkpoint
 
 MODEL_OVERRIDES = {
     "timegan": {
@@ -174,3 +175,91 @@ def test_early_stopping_patience_setting(tmp_path, patience, expected_epochs):
     train.main(["--model", "diffusion", "--config", str(config)])
     payload = torch.load(tmp_path / "ckpt" / "diffusion_FAKE.pt", weights_only=True)
     assert len(payload["history"]["val_loss"]) == expected_epochs
+
+
+@pytest.mark.parametrize("model", MODEL_NAMES)
+def test_train_on_several_tickers(model, tmp_path):
+    """One checkpoint for all tickers, then one synthetic file per ticker in its own units."""
+    config = _write_config(tmp_path, model, tickers=("AAA", "BBB"))
+    raw = tmp_path / "raw" / "BBB_1d.parquet"
+    df = pd.read_parquet(raw)
+    df["Volume"] *= 1000  # tells the tickers' volume baselines apart
+    df.to_parquet(raw)
+    train.main(["--model", model, "--config", str(config), "--tickers", "AAA", "BBB", "AAA"])
+    ckpt = tmp_path / "ckpt" / f"{model}_AAA+BBB.pt"
+    trained = torch.load(ckpt, weights_only=True)["data"]["tickers"]
+    assert list(trained) == ["AAA", "BBB"]
+    for ticker in trained:
+        with np.load(tmp_path / "processed" / "AAA+BBB" / f"{ticker}_windows.npz") as z:
+            assert z["scaler_scale"].tolist() == trained[ticker]["scaler"]["scale"]
+    assert not (tmp_path / "processed" / "AAA_windows.npz").exists()
+
+    out = tmp_path / "all"
+    generate.main(["--checkpoint", str(ckpt), "--num-samples", "20", "--output-dir", str(out)])
+    volume = {}
+    for ticker in trained:
+        with np.load(out / f"{model}_AAA+BBB_{ticker}.npz") as z:
+            assert z["windows"].shape == (20, 16, 5)
+            volume[ticker] = np.median(z["ohlcv"][..., 4])
+    assert volume["BBB"] > 50 * volume["AAA"]
+
+    out = tmp_path / "one"
+    argv = ["--checkpoint", str(ckpt), "--num-samples", "5", "--output-dir", str(out)]
+    generate.main(argv + ["--tickers", "BBB"])
+    assert [p.name for p in out.iterdir()] == [f"{model}_AAA+BBB_BBB.npz"]
+    with pytest.raises(SystemExit):
+        generate.main(argv + ["--tickers", "CCC"])
+
+
+def test_vae_groups_follow_the_ticker_order(tmp_path):
+    """Stored windows are labelled with the ticker they came from."""
+    config = _write_config(tmp_path, "vae_copula", tickers=("AAA", "BBB"))
+    train.main(["--model", "vae_copula", "--config", str(config), "--tickers", "AAA", "BBB"])
+    payload = torch.load(tmp_path / "ckpt" / "vae_copula_AAA+BBB.pt", weights_only=True)
+    state = payload["model_state_dict"]
+    start = 0
+    model, _ = load_checkpoint(tmp_path / "ckpt" / "vae_copula_AAA+BBB.pt")
+    for i, ticker in enumerate(("AAA", "BBB")):
+        with np.load(tmp_path / "processed" / "AAA+BBB" / f"{ticker}_windows.npz") as z:
+            windows = torch.tensor(z["train"])
+        stop = start + len(windows)
+        assert (state["posterior_group"][start:stop] == i).all()
+        with torch.no_grad():
+            mu, _ = model.encoder(model.to_model_space(windows))
+        torch.testing.assert_close(state["posterior_mu"][start:stop], mu, atol=1e-4, rtol=1e-4)
+        start = stop
+    assert start == len(state["posterior_group"])
+
+
+def test_generate_from_checkpoint_without_tickers_entry(tmp_path):
+    """Checkpoints written before multi-ticker training hold one scaler at the top level."""
+    config = _write_config(tmp_path, "vae_copula")
+    train.main(["--model", "vae_copula", "--config", str(config)])
+    ckpt = tmp_path / "ckpt" / "vae_copula_FAKE.pt"
+    payload = torch.load(ckpt, weights_only=True)
+    payload["data"].update(payload["data"].pop("tickers")["FAKE"])
+    del payload["model_state_dict"]["posterior_group"]
+    old = tmp_path / "old.pt"
+    torch.save(payload, old)
+    files = []
+    for name, path in (("new", ckpt), ("old", old)):
+        argv = ["--checkpoint", str(path), "--num-samples", "8", "--output-dir", str(tmp_path)]
+        generate.main(argv + ["--output-name", name, "--seed", "0"])
+        with np.load(tmp_path / f"{name}.npz") as z:
+            files.append((z["windows"], z["ohlcv"]))
+    np.testing.assert_array_equal(files[0][0], files[1][0])
+    np.testing.assert_array_equal(files[0][1], files[1][1])
+
+
+def test_several_tickers_need_zscore(tmp_path):
+    config = _write_config(tmp_path, "vae_copula", tickers=("A", "B"), normalization="minmax")
+    with pytest.raises(SystemExit):
+        train.main(["--model", "vae_copula", "--config", str(config), "--tickers", "A", "B"])
+
+
+def test_run_name():
+    assert train.run_name(["AAPL"]) == "AAPL"
+    assert train.run_name(["AAPL", "MSFT"]) == "AAPL+MSFT"
+    many = list("ABCDEFG")
+    assert train.run_name(many).startswith("A+6more-")
+    assert train.run_name(many) != train.run_name(many[:-1] + ["H"])

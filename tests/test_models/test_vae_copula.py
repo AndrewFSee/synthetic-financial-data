@@ -688,3 +688,44 @@ def test_regime_to_heads_feeds_regime_into_output_heads():
     assert torch.allclose(log_var[1] - log_var[0], w.expand_as(log_var[0]), atol=1e-5)
     assert VAECopula(regime_driver=0, **kwargs).decoder.head_inputs == 0
     assert VAECopula(regime_to_heads=True, **kwargs).decoder.head_inputs == 0
+
+
+@pytest.mark.parametrize("sampler", ["posterior", "prior"])
+def test_generate_from_one_group(sampler):
+    """``group`` limits the reused training windows to that ticker's."""
+    vae = VAECopula(
+        input_dim=2, hidden_dim=8, latent_dim=3, seq_length=10, num_layers=1, regime_driver=0
+    )
+    groups = [0] * 30 + [1] * 10
+    vae.fit_latent_sampler(
+        torch.utils.data.DataLoader(torch.randn(40, 10, 2), batch_size=16), groups=groups
+    )
+    vae.posterior_regime = torch.tensor(groups, dtype=torch.float32)
+    seen = []
+    condition = vae._condition
+    vae._condition = lambda z, regime: seen.append(regime) or condition(z, regime)
+    for group in (0, 1):
+        assert vae.generate(200, sampler=sampler, group=group).shape == (200, 10, 2)
+        assert (seen[-1] == group).all()
+    vae.generate(200, sampler=sampler)
+    assert set(seen[-1].tolist()) == {0.0, 1.0}
+    with pytest.raises(ValueError, match="group 2"):
+        vae.generate(5, sampler=sampler, group=2)
+
+
+def test_groups_round_trip_and_older_state_dict():
+    kwargs = dict(input_dim=2, hidden_dim=8, latent_dim=3, seq_length=10, num_layers=1)
+    loader = torch.utils.data.DataLoader(torch.randn(40, 10, 2), batch_size=16)
+    vae = VAECopula(**kwargs)
+    with pytest.raises(ValueError, match="3 groups for 40 windows"):
+        vae.fit_latent_sampler(loader, groups=[0, 0, 1])
+    vae.fit_latent_sampler(loader, groups=[0] * 25 + [1] * 15)
+    other = VAECopula(**kwargs)
+    other.load_state_dict(vae.state_dict())
+    assert torch.equal(other.posterior_group, vae.posterior_group)
+    # Checkpoints from before multi-ticker training have no posterior_group.
+    old = {k: v for k, v in vae.state_dict().items() if k != "posterior_group"}
+    fresh = VAECopula(**kwargs)
+    fresh.load_state_dict(old)
+    assert len(fresh.posterior_group) == 0
+    assert fresh.generate(5).shape == (5, 10, 2)

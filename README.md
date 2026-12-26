@@ -217,13 +217,39 @@ Writes:
 
 For models with a validation split, the checkpoint holds the best-validation weights (EMA weights when `ema_decay` is set). The VAE and DDPM configs also stop early, after 50 epochs without a new best (`early_stopping_patience`).
 
+**Several tickers at once.** `--tickers` trains one model on the windows of all the tickers you list:
+
+```bash
+synfin-train --model vae_copula --tickers AAPL MSFT JPM
+synfin-generate --checkpoint checkpoints/vae_copula_AAPL+MSFT+JPM.pt     # one file per ticker
+synfin-evaluate \
+    --real-data data/processed/AAPL+MSFT+JPM/AAPL_windows.npz \
+    --synthetic-data data/synthetic/vae_copula_AAPL+MSFT+JPM_AAPL.npz
+```
+
+- The train/val/test split uses the same dates for every ticker, so one ticker's training rows never overlap another's test period.
+- Each ticker is scaled by its own volatility, and samples are un-scaled the same way. This needs `normalization: zscore`.
+- No window mixes tickers, and each generated window is for one ticker: the model doesn't learn how tickers move together.
+- Only the VAE knows which ticker it is generating: its default sampler reuses that ticker's training windows. The other models draw from the pool, so their files differ between tickers only in scale.
+- With more than five tickers the name is shortened, e.g. `AAPL+9more-1a2b3c`.
+
+Pooling is not automatically better. For the VAE on AAPL, MSFT and JPM (mean of 3 seeds), one shared model scored lower on realism than a model per ticker, with no overall gain on held-out likelihood or TSTR:
+
+| | Realism, own model | Realism, shared model |
+|---|---|---|
+| AAPL | **0.872** | 0.829 |
+| MSFT | **0.926** | 0.906 |
+| JPM | **0.914** | 0.882 |
+
+Most of the drop is in the discriminative score. Larger pools, tickers with short histories and the other models have not been compared.
+
 ### 3. Generate synthetic data
 
 ```bash
 synfin-generate --checkpoint checkpoints/vae_copula_AAPL.pt --num-samples 1000
 ```
 
-The model is rebuilt from the checkpoint and its samples are un-scaled to the original feature units. Output goes to `data/synthetic/<model>_<TICKER>.npz` with:
+The model is rebuilt from the checkpoint and its samples are un-scaled to the original feature units. Output goes to `data/synthetic/<model>_<TICKER>.npz` (for a multi-ticker checkpoint, one `<model>_<run>_<TICKER>.npz` per ticker; `--tickers` picks some of them) with:
 - `windows`: generated feature windows
 - `feature_names`
 - `ohlcv`: valid OHLCV bars rebuilt from the generated returns (needs all five `returns` features)
