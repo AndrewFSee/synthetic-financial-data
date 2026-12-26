@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader
 from synfin.data.dataset import OHLCVDataset
 from synfin.models.factory import MODEL_NAMES, create_model, model_kwargs_from_config
 from synfin.models.vae_copula import VAECopula
+from synfin.training.callbacks import EarlyStopping, ModelCheckpoint
 from synfin.training.checkpoint import load_checkpoint, save_checkpoint
 from synfin.training.ema import EMA
 from synfin.training.trainer import Trainer, build_scheduler
@@ -189,3 +190,44 @@ def test_repo_configs_load():
         cfg = load_config(f"configs/{name}.yaml")
         assert "defaults" not in cfg
         assert cfg["data"]["feature_set"] == "returns"
+
+
+def test_early_stopping_ends_training(loaders):
+    """Regression: the Trainer couldn't call EarlyStopping and never read should_stop."""
+    train_loader, val_loader = loaders
+    model, _ = _small("diffusion")
+    stopper = EarlyStopping(patience=2, min_delta=1e9)  # nothing counts as an improvement
+    trainer = Trainer(model, torch.optim.Adam(model.parameters()), callbacks=[stopper])
+    for _ in range(2):  # the callback is reset, so a second run isn't cut short
+        history = trainer.train(train_loader, epochs=10, val_loader=val_loader)
+        assert len(history["train_loss"]) == 3
+    assert len(trainer.train(train_loader, epochs=10)["train_loss"]) == 3  # training loss
+
+
+def test_early_stopping_rejects_unknown_metric(loaders):
+    model, _ = _small("diffusion")
+    callbacks = [EarlyStopping(monitor="nope")]
+    trainer = Trainer(model, torch.optim.Adam(model.parameters()), callbacks=callbacks)
+    with pytest.raises(KeyError, match="nope"):
+        trainer.train(loaders[0], epochs=1)
+
+
+@pytest.mark.parametrize("ema_decay", [None, 0.9])
+def test_model_checkpoint_saves_the_best_weights(loaders, tmp_path, ema_decay):
+    """Regression: the Trainer couldn't call ModelCheckpoint."""
+    train_loader, val_loader = loaders
+    model, _ = _small("diffusion")
+    checkpoint = ModelCheckpoint(str(tmp_path))
+    seen = []
+    trainer = Trainer(
+        model,
+        torch.optim.Adam(model.parameters()),
+        callbacks=[checkpoint, lambda epoch, metrics: seen.append(epoch)],
+        ema_decay=ema_decay,
+    )
+    trainer.train(train_loader, epochs=3, val_loader=val_loader)
+    assert seen == [0, 1, 2]  # plain callables still work
+    saved = torch.load(checkpoint.best_path, weights_only=True)
+    assert saved["epoch"] == trainer.best_epoch
+    for k, v in model.state_dict().items():  # the Trainer restored the best weights
+        assert torch.equal(saved["model_state_dict"][k], v), k

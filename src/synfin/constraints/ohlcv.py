@@ -97,7 +97,8 @@ def apply_all_constraints(
 ) -> pd.DataFrame:
     """Apply all OHLCV constraints in sequence.
 
-    Order: positive prices → OHLC relationships → volume → price continuity.
+    Order: positive prices → price continuity → OHLC relationships → volume.
+    Continuity moves Close, so it has to run before High/Low are fitted around it.
 
     Args:
         df: OHLCV DataFrame to post-process.
@@ -108,7 +109,7 @@ def apply_all_constraints(
         Corrected OHLCV DataFrame.
     """
     df = enforce_positive_prices(df)
+    df = enforce_price_continuity(df, max_gap_pct=max_gap_pct)
     df = enforce_ohlc_constraints(df)
     df = enforce_volume_constraints(df, round_to_int=round_volume)
-    df = enforce_price_continuity(df, max_gap_pct=max_gap_pct)
     return df

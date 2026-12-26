@@ -81,3 +81,13 @@ def test_diffusion_ts_ddpm_sample(small_diffusion_ts):
     """DDPM sampler produces correct shape."""
     samples = sample(small_diffusion_ts, num_samples=2, seq_length=10, method="ddpm")
     assert samples.shape == (2, 10, 5)
+
+
+@pytest.mark.parametrize("ddim_steps", [50, 300, 600])
+def test_ddim_spread_does_not_depend_on_step_count(ddim_steps):
+    """With the ideal denoiser for N(0, 1) data, samples have std ~1 (was 0.80 at 600 steps)."""
+    model = DiffusionTS(in_channels=2, d_model=8, n_heads=2, n_layers=1)
+    model.predict_x0 = lambda x, t: model.sqrt_alphas_cumprod[t][:, None, None] * x
+    torch.manual_seed(0)
+    out = sample(model, num_samples=300, seq_length=30, method="ddim", ddim_steps=ddim_steps)
+    assert out.std().item() == pytest.approx(1.0, abs=0.04)

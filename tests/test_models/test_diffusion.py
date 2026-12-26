@@ -7,6 +7,7 @@ from synfin.models.diffusion import DiffusionModel
 from synfin.models.diffusion.noise_schedule import (
     compute_schedule_constants,
     cosine_beta_schedule,
+    ddim_timesteps,
     linear_beta_schedule,
 )
 from synfin.models.diffusion.sampler import sample
@@ -129,3 +130,25 @@ def test_v_prediction_ancestral_sampling_stays_finite():
 def test_unknown_prediction():
     with pytest.raises(ValueError):
         DiffusionModel(prediction="score")
+
+
+@pytest.mark.parametrize("num_steps", [1, 7, 50, 300, 400, 600, 999, 1000, 5000])
+def test_ddim_timesteps_always_end_at_zero(num_steps):
+    """Regression: 600 steps used to stop at t = 400."""
+    steps = ddim_timesteps(1000, num_steps)
+    assert len(steps) == min(num_steps, 1000)
+    assert steps[-1] == 0 and steps[0] < 1000
+    assert all(a > b for a, b in zip(steps, steps[1:]))
+
+
+def test_ddim_timesteps_default_grid_and_validation():
+    assert ddim_timesteps(1000, 50) == list(range(980, -1, -20))
+    with pytest.raises(ValueError):
+        ddim_timesteps(1000, 0)
+
+
+def test_ddim_accepts_more_steps_than_timesteps(small_diffusion):
+    """Regression: raised 'range() arg 3 must not be zero'."""
+    steps = small_diffusion.num_timesteps * 3
+    out = sample(small_diffusion, num_samples=2, seq_length=10, method="ddim", ddim_steps=steps)
+    assert torch.isfinite(out).all()

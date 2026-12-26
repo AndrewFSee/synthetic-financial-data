@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch.nn as nn
 from torch import Tensor
 
+from synfin.models.rnn import make_rnn
+
 
 class Embedder(nn.Module):
     """GRU/LSTM-based embedding network.
@@ -29,13 +31,7 @@ class Embedder(nn.Module):
     ) -> None:
         super().__init__()
         rnn_cls = nn.GRU if rnn_type.lower() == "gru" else nn.LSTM
-        self.rnn = rnn_cls(
-            input_size=input_dim,
-            hidden_size=hidden_dim,
-            num_layers=num_layers,
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0.0,
-        )
+        self.rnn = make_rnn(rnn_cls, input_dim, hidden_dim, num_layers, dropout)
         self.proj = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.Sigmoid(),

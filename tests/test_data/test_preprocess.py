@@ -189,3 +189,9 @@ def test_windows_to_ohlcv_always_valid_bars():
     assert (lo <= np.minimum(o, c) + 1e-12).all()
     assert (h >= np.maximum(o, c) - 1e-12).all()
     assert (v >= 1).all() and (ohlcv[..., :4] > 0).all()
+
+
+def test_preprocess_rejects_unknown_feature_columns(sample_df):
+    """Regression: a misspelled data.features entry was dropped with only a warning."""
+    with pytest.raises(ValueError, match="LogVolRel"):
+        preprocess(sample_df, window_size=10, feature_cols=["LogReturn", "LogVolRel"])

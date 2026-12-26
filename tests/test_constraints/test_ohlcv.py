@@ -85,3 +85,20 @@ def test_apply_all_constraints(invalid_ohlcv):
     assert (fixed["Volume"] > 0).all()
     oc_max = fixed[["Open", "Close"]].max(axis=1)
     assert (fixed["High"] >= oc_max - 1e-10).all()
+
+
+def test_apply_all_constraints_keeps_bars_valid_after_clipping_a_jump():
+    """Regression: clipping Close after fitting High/Low left Close outside [Low, High]."""
+    df = pd.DataFrame(
+        {
+            "Open": [100.0, 199.0, 201.0, 90.0],
+            "High": [101.0, 202.0, 203.0, 91.0],
+            "Low": [99.0, 198.0, 200.0, 88.0],
+            "Close": [100.0, 200.0, 202.0, 89.0],
+            "Volume": [1.0, 1.0, 1.0, 1.0],
+        }
+    )
+    fixed = apply_all_constraints(df, max_gap_pct=0.20)
+    assert (fixed["Close"].pct_change().dropna().abs() <= 0.20 + 1e-9).all()
+    assert (fixed["Low"] <= fixed[["Open", "Close"]].min(axis=1)).all()
+    assert (fixed["High"] >= fixed[["Open", "Close"]].max(axis=1)).all()

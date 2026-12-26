@@ -9,6 +9,8 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from synfin.models.rnn import make_rnn
+
 
 class Decoder(nn.Module):
     """Recurrent VAE decoder.
@@ -144,13 +146,7 @@ class Decoder(nn.Module):
         self.fc_hidden = nn.Linear(latent_dim, hidden_dim)
 
         rnn_cls = nn.LSTM if rnn_type.lower() == "lstm" else nn.GRU
-        self.rnn = rnn_cls(
-            input_size=latent_dim,
-            hidden_size=hidden_dim,
-            num_layers=num_layers,
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0.0,
-        )
+        self.rnn = make_rnn(rnn_cls, latent_dim, hidden_dim, num_layers, dropout)
         self.output_proj = nn.Linear(hidden_dim + head_inputs, output_dim)
         self.log_var_proj = (
             nn.Linear(hidden_dim + head_inputs, output_dim) if heteroscedastic else None

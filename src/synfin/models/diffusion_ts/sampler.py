@@ -14,6 +14,7 @@ import logging
 import torch
 from torch import Tensor
 
+from synfin.models.diffusion.noise_schedule import ddim_timesteps
 from synfin.models.diffusion_ts.diffusion_ts import DiffusionTS
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,7 @@ def ddim_sample(
         model: Trained DiffusionTS model.
         num_samples: Number of sequences to generate.
         seq_length: Sequence length.
-        num_steps: Number of DDIM sampling steps (< num_timesteps).
+        num_steps: Number of DDIM sampling steps (capped at num_timesteps).
         eta: Stochasticity (0 = deterministic, 1 = DDPM-like).
         device: Compute device.
 
@@ -87,8 +88,7 @@ def ddim_sample(
     """
     model.eval()
     T = model.num_timesteps
-    step_size = max(T // num_steps, 1)
-    timesteps = list(reversed(range(0, T, step_size)))[:num_steps]
+    timesteps = ddim_timesteps(T, num_steps)
 
     x = torch.randn(num_samples, seq_length, model.in_channels, device=device)
 
