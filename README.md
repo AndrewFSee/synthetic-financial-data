@@ -233,17 +233,24 @@ synfin-evaluate \
 - Only the VAE knows which ticker it is generating: the ticker is an input to its encoder and decoder (`ticker_conditioning`), and its default sampler reuses that ticker's training windows. The other models draw from the pool, so their files differ between tickers only in scale.
 - With more than five tickers the name is shortened, e.g. `AAPL+9more-1a2b3c`.
 
-A shared model has not beaten a model per ticker so far. Realism of the VAE on AAPL, MSFT and JPM (mean of 3 seeds):
+**When a shared model helps.** For the VAE, use one for tickers with short histories; with a full history, a model per ticker is as good or better. This compares a model per ticker with one model trained on 30 tickers (25 large US companies with data for all of 2015–2024, and 5 listed in 2019–2020). Means of 3 seeds, with the same split dates for both:
 
-| | Own model | Shared, no ticker input | Shared, ticker input (default) |
-|---|---|---|---|
-| AAPL | **0.872** | 0.829 | 0.823 |
-| MSFT | **0.926** | 0.906 | 0.920 |
-| JPM | **0.914** | 0.882 | 0.905 |
-| Average | **0.904** | 0.872 | 0.883 |
-| Average discriminative score | **0.922** | 0.817 | 0.911 |
+| | Training windows | Realism, own | Realism, shared | Held-out loss, own | Held-out loss, shared | Memorization, own | Memorization, shared |
+|---|---|---|---|---|---|---|---|
+| 8 full histories | 1,717 | **0.917** | 0.910 | **-0.004** | 0.031 | 4.0% | 8.0% |
+| 5 short histories | 221–622 | 0.865 | **0.918** | -0.073 | **-0.083** | 1.3% | 4.2% |
+| UBER | 622 | 0.939 | **0.945** | **-0.167** | -0.141 | 0.8% | 4.6% |
+| CRWD | 600 | 0.902 | **0.929** | **-0.054** | -0.023 | 1.3% | 3.7% |
+| SNOW | 281 | 0.848 | **0.911** | 0.010 | **-0.032** | 2.2% | 5.9% |
+| PLTR | 271 | 0.818 | **0.871** | -0.041 | **-0.098** | 0.0% | 0.2% |
+| ABNB | 221 | 0.816 | **0.932** | -0.113 | **-0.123** | 2.3% | 6.6% |
 
-The ticker input makes the shared model's windows almost as hard to tell from real ones as those of separate models, but it doesn't help AAPL overall. It also overfits sooner: held-out loss is slightly worse than without it. TSTR shows no clear difference between the three. Larger pools, tickers with short histories and the other models have not been compared.
+- **Short histories:** the shared model had the higher realism in 14 of 15 runs. Most of the gain is in the discriminative score (0.65 → 0.93). Held-out loss (lower is better) improves for the three tickers with under 300 training windows, not for the two with about 600.
+- **Full histories** (AAPL, MSFT, JPM, NVDA, XOM, UNH, KO, BA): realism is about the same, but held-out loss is worse in all 24 runs.
+- **Memorization:** the shared model's samples are closer to real training windows. About 5% is expected without memorization, and the evaluation flags NVDA and BA on every seed. Check the privacy section of the report before sharing data from a large pool.
+- TSTR shows no clear difference. Scores for short histories are noisier, since they rest on few real windows.
+
+A pool of three did not help. With only AAPL, MSFT and JPM, average realism was 0.904 for a model per ticker, 0.872 for a shared model without the ticker input and 0.883 with it; the 30-ticker model reaches 0.903 on the same three. The other models have not been compared.
 
 ### 3. Generate synthetic data
 
