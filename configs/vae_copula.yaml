@@ -61,6 +61,12 @@ model:
   # JPM's crash-window return volatility fell to ~0.83 of realized (trimmed kurtosis
   # 8.4 -> 6.2); with this it is 8.2 (real 9.8).
   regime_to_heads: true
+  # When training on several tickers (--tickers), feed each window's ticker to the
+  # encoder and decoder. No effect on a single ticker. On AAPL+MSFT+JPM (3 seeds) it
+  # raises the window discriminator score 0.82 -> 0.91 (own model per ticker: 0.92) and
+  # realism 0.872 -> 0.883 (own model: 0.904), but overfits sooner: held-out loss is
+  # slightly worse. The noise parameters are still shared by all tickers. See README.
+  ticker_conditioning: true
 
   # Latent copula, fitted to draws from the encoder's posteriors after training;
   # used when generation.latent_sampler is "copula".

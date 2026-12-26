@@ -230,18 +230,20 @@ synfin-evaluate \
 - The train/val/test split uses the same dates for every ticker, so one ticker's training rows never overlap another's test period.
 - Each ticker is scaled by its own volatility, and samples are un-scaled the same way. This needs `normalization: zscore`.
 - No window mixes tickers, and each generated window is for one ticker: the model doesn't learn how tickers move together.
-- Only the VAE knows which ticker it is generating: its default sampler reuses that ticker's training windows. The other models draw from the pool, so their files differ between tickers only in scale.
+- Only the VAE knows which ticker it is generating: the ticker is an input to its encoder and decoder (`ticker_conditioning`), and its default sampler reuses that ticker's training windows. The other models draw from the pool, so their files differ between tickers only in scale.
 - With more than five tickers the name is shortened, e.g. `AAPL+9more-1a2b3c`.
 
-Pooling is not automatically better. For the VAE on AAPL, MSFT and JPM (mean of 3 seeds), one shared model scored lower on realism than a model per ticker, with no overall gain on held-out likelihood or TSTR:
+A shared model has not beaten a model per ticker so far. Realism of the VAE on AAPL, MSFT and JPM (mean of 3 seeds):
 
-| | Realism, own model | Realism, shared model |
-|---|---|---|
-| AAPL | **0.872** | 0.829 |
-| MSFT | **0.926** | 0.906 |
-| JPM | **0.914** | 0.882 |
+| | Own model | Shared, no ticker input | Shared, ticker input (default) |
+|---|---|---|---|
+| AAPL | **0.872** | 0.829 | 0.823 |
+| MSFT | **0.926** | 0.906 | 0.920 |
+| JPM | **0.914** | 0.882 | 0.905 |
+| Average | **0.904** | 0.872 | 0.883 |
+| Average discriminative score | **0.922** | 0.817 | 0.911 |
 
-Most of the drop is in the discriminative score. Larger pools, tickers with short histories and the other models have not been compared.
+The ticker input makes the shared model's windows almost as hard to tell from real ones as those of separate models, but it doesn't help AAPL overall. It also overfits sooner: held-out loss is slightly worse than without it. TSTR shows no clear difference between the three. Larger pools, tickers with short histories and the other models have not been compared.
 
 ### 3. Generate synthetic data
 

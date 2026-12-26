@@ -9,9 +9,9 @@ left out a column they need).
 
 A checkpoint trained on several tickers gets one file per ticker,
 ``<model>_<run>_<TICKER>.npz``, each with ``--num-samples`` windows un-scaled with
-that ticker's scaler. The VAE's default sampler also draws only from that ticker's
-training windows; the other models don't know tickers, so their files differ only
-in scale.
+that ticker's scaler. The VAE takes the ticker as an input (``model.ticker_conditioning``)
+and its default sampler draws only from that ticker's training windows; the other
+models don't know tickers, so their files differ only in scale.
 """
 
 from __future__ import annotations

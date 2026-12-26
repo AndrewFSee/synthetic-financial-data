@@ -18,6 +18,13 @@ from synfin.models.vae_copula.encoder import Encoder
 logger = logging.getLogger(__name__)
 
 
+def _split_batch(batch, device: torch.device) -> Tuple[Tensor, Optional[Tensor]]:
+    """``x``, ``(x,)`` or ``(x, group)`` from a DataLoader -> (x, group or None) on ``device``."""
+    if isinstance(batch, (list, tuple)):
+        return batch[0].to(device), batch[1].to(device) if len(batch) > 1 else None
+    return batch.to(device), None
+
+
 class VAECopula(nn.Module):
     """Variational Autoencoder with optional Copula for financial time series.
 
@@ -88,6 +95,10 @@ class VAECopula(nn.Module):
             on big moves). Gaussian observation model only.
         garch_noise: Add GARCH(1,1) volatility feedback to the observation noise,
             so large moves cluster (Gaussian observation model only).
+        num_groups: Number of groups (tickers) to condition on; 0 turns it off. A
+            one-hot of each window's group is fed to the encoder at every step, and
+            to the decoder's RNN and output heads. The noise parameters (AR, tails,
+            GARCH, cross-feature mixing) are still shared by all groups.
     """
 
     def __init__(
@@ -111,6 +122,7 @@ class VAECopula(nn.Module):
         regime_driver: Optional[int] = None,
         power_features: Optional[Sequence[Sequence[float]]] = None,
         regime_to_heads: bool = False,
+        num_groups: int = 0,
     ) -> None:
         super().__init__()
         if recon_loss not in ("gaussian", "mse", "mae"):
@@ -122,6 +134,7 @@ class VAECopula(nn.Module):
         sample_dim = latent_dim + (self.regime_driver is not None)
         get_copula(copula_type, sample_dim, df=copula_df)  # validates copula_type
         self.latent_dim = latent_dim
+        self.num_groups = num_groups
         self.kl_weight = kl_weight
         self.recon_loss = recon_loss
         self.copula_type = copula_type
@@ -147,7 +160,7 @@ class VAECopula(nn.Module):
         self.register_buffer("power_feature_lambda", torch.tensor([f[3] for f in pf]))
 
         self.encoder = Encoder(
-            input_dim=input_dim,
+            input_dim=input_dim + num_groups,
             hidden_dim=hidden_dim,
             latent_dim=latent_dim,
             num_layers=num_layers,
@@ -155,7 +168,7 @@ class VAECopula(nn.Module):
             dropout=dropout,
         )
         self.decoder = Decoder(
-            latent_dim=sample_dim,
+            latent_dim=sample_dim + num_groups,
             hidden_dim=hidden_dim,
             output_dim=input_dim,
             seq_length=seq_length,
@@ -168,7 +181,7 @@ class VAECopula(nn.Module):
             garch_noise=garch_noise and recon_loss == "gaussian",
             magnitude_driver=magnitude_driver if recon_loss == "gaussian" else None,
             correlated_noise=correlated_noise and recon_loss == "gaussian",
-            head_inputs=1 if self.regime_driver is not None and regime_to_heads else 0,
+            head_inputs=num_groups + (self.regime_driver is not None and regime_to_heads),
         )
 
     def reparameterize(self, mu: Tensor, log_var: Tensor) -> Tensor:
@@ -233,26 +246,44 @@ class VAECopula(nn.Module):
         """Volatility regime per window: log realized volatility of the driver, shape (batch,)."""
         return torch.log(x[..., self.regime_driver].std(dim=1, unbiased=False) + 1e-6)
 
-    def _condition(self, z: Tensor, regime: Optional[Tensor]) -> Tensor:
-        """Decoder input: z, plus the regime when conditioning is on."""
-        if self.regime_driver is None:
-            return z
-        return torch.cat([z, regime[:, None].to(z)], dim=1)
+    def _one_hot(self, group: Optional[Tensor]) -> Tensor:
+        if group is None:
+            raise ValueError(f"This model was built for {self.num_groups} groups; pass `group`.")
+        return F.one_hot(group, self.num_groups)
 
-    def forward(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    def encode(self, y: Tensor, group: Optional[Tensor] = None) -> Tuple[Tensor, Tensor]:
+        """Posterior (mu, log_var) of model-space windows ``y``, given their groups if used."""
+        if self.num_groups:
+            hot = self._one_hot(group).to(y)
+            y = torch.cat([y, hot[:, None].expand(-1, y.shape[1], -1)], dim=2)
+        return self.encoder(y)
+
+    def _condition(
+        self, z: Tensor, regime: Optional[Tensor], group: Optional[Tensor] = None
+    ) -> Tensor:
+        """Decoder input: z, plus the regime and the one-hot group when those are used."""
+        parts = [z]
+        if self.regime_driver is not None:
+            parts.append(regime[:, None].to(z))
+        if self.num_groups:  # last, next to the regime: Decoder.head_inputs takes the tail
+            parts.append(self._one_hot(group).to(z))
+        return torch.cat(parts, dim=1) if len(parts) > 1 else z
+
+    def forward(self, x: Tensor, group: Optional[Tensor] = None) -> Tuple[Tensor, Tensor, Tensor]:
         """Forward pass through the VAE.
 
         Args:
             x: Input sequences, shape (batch, seq_len, input_dim).
+            group: Group index per window, shape (batch,); needed if ``num_groups`` > 0.
 
         Returns:
             Tuple of (x_recon, mu, log_var).
         """
         y = self.to_model_space(x)
-        mu, log_var = self.encoder(y)
+        mu, log_var = self.encode(y, group)
         z = self.reparameterize(mu, log_var)
         regime = self.window_regime(y) if self.regime_driver is not None else None
-        x_recon = self.decoder(self._condition(z, regime))
+        x_recon = self.decoder(self._condition(z, regime, group))
         return x_recon, mu, log_var
 
     def elbo_loss(
@@ -289,7 +320,7 @@ class VAECopula(nn.Module):
         return recon_loss + beta * kl_loss, recon_loss, kl_loss
 
     def negative_elbo(
-        self, x: Tensor, kl_weight: Optional[float] = None
+        self, x: Tensor, kl_weight: Optional[float] = None, group: Optional[Tensor] = None
     ) -> Tuple[Tensor, Tensor, Tensor]:
         """Training objective for any ``recon_loss``: (loss, recon, kl).
 
@@ -302,20 +333,21 @@ class VAECopula(nn.Module):
         Args:
             x: Sequences, shape (batch, seq_len, input_dim).
             kl_weight: Optional override for beta.
+            group: Group index per window; needed if ``num_groups`` > 0.
 
         Returns:
             Tuple of (total_loss, recon_loss, kl_loss).
         """
         if self.recon_loss != "gaussian":
-            x_recon, mu, log_var = self(x)
+            x_recon, mu, log_var = self(x, group)
             return self.elbo_loss(x, x_recon, mu, log_var, kl_weight)
         beta = kl_weight if kl_weight is not None else self.kl_weight
         y = self.to_model_space(x)
-        mu, log_var = self.encoder(y)
+        mu, log_var = self.encode(y, group)
         z = self.reparameterize(mu, log_var)
         regime = self.window_regime(y) if self.regime_driver is not None else None
         # NLL of x = NLL of y - log|dy/dx|.
-        recon = self.decoder.nll(y, self._condition(z, regime)) - self._log_jacobian(x)
+        recon = self.decoder.nll(y, self._condition(z, regime, group)) - self._log_jacobian(x)
         elements = x.shape[1] * x.shape[2]
         kl = (-0.5 * (1 + log_var - mu.pow(2) - log_var.exp()).sum(dim=1)).mean() / elements
         return recon + beta * kl, recon, kl
@@ -356,9 +388,9 @@ class VAECopula(nn.Module):
             epoch_loss = epoch_recon = epoch_kl = 0.0
             self.train()
             for batch in dataloader:
-                x: Tensor = batch.to(device)
+                x, group = _split_batch(batch, device)
                 optimizer.zero_grad()
-                loss, recon_loss, kl_loss = self.negative_elbo(x, beta)
+                loss, recon_loss, kl_loss = self.negative_elbo(x, beta, group)
                 loss.backward()
                 optimizer.step()
                 epoch_loss += loss.item()
@@ -436,10 +468,11 @@ class VAECopula(nn.Module):
         if not params or steps <= 0:
             return None
         self.eval()
-        batches = [b[0] if isinstance(b, (list, tuple)) else b for b in dataloader]
-        x = self.to_model_space(torch.cat(batches).to(device))
+        batches = [_split_batch(b, device) for b in dataloader]
+        x = self.to_model_space(torch.cat([b[0] for b in batches]))
+        group = torch.cat([b[1] for b in batches]) if batches[0][1] is not None else None
         with torch.no_grad():
-            mu, log_var = self.encoder(x)
+            mu, log_var = self.encode(x, group)
             regime = self.window_regime(x) if self.regime_driver is not None else None
         trainable = {p: p.requires_grad for p in self.parameters()}
         for p in self.parameters():
@@ -451,7 +484,7 @@ class VAECopula(nn.Module):
             for _ in range(steps):
                 z = mu + torch.exp(0.5 * log_var) * torch.randn_like(mu)
                 optimizer.zero_grad()
-                loss = self.decoder.nll(x, self._condition(z, regime))
+                loss = self.decoder.nll(x, self._condition(z, regime, group))
                 loss.backward()
                 optimizer.step()
         finally:
@@ -465,7 +498,6 @@ class VAECopula(nn.Module):
         self,
         dataloader: DataLoader,
         device: torch.device = torch.device("cpu"),
-        groups: Optional[Sequence[int]] = None,
     ) -> None:
         """Prepare latent sampling from the aggregate posterior of the training data.
 
@@ -479,27 +511,26 @@ class VAECopula(nn.Module):
         windows and are saved with the checkpoint.
 
         Args:
-            dataloader: DataLoader with (training) sequences.
+            dataloader: DataLoader with (training) sequences. If it yields
+                ``(x, group)``, each window's group (ticker) is stored too, so
+                :meth:`generate` can sample one group.
             device: Compute device.
-            groups: Optional group (ticker) index per window, so :meth:`generate` can
-                sample one group. The dataloader must then not shuffle.
         """
         self.eval()
-        mus, log_vars, regimes = [], [], []
+        mus, log_vars, regimes, groups = [], [], [], []
         for batch in dataloader:
-            if isinstance(batch, (list, tuple)):
-                batch = batch[0]
-            batch = self.to_model_space(batch.to(device))
-            mu, log_var = self.encoder(batch)
+            batch, group = _split_batch(batch, device)
+            batch = self.to_model_space(batch)
+            mu, log_var = self.encode(batch, group)
+            if group is not None:
+                groups.append(group.cpu())
             mus.append(mu.cpu())
             log_vars.append(log_var.cpu())
             if self.regime_driver is not None:
                 regimes.append(self.window_regime(batch).cpu())
         mu, log_var = torch.cat(mus), torch.cat(log_vars)
-        group = torch.as_tensor([] if groups is None else groups, dtype=torch.long)
-        if groups is not None and len(group) != len(mu):
-            raise ValueError(f"{len(group)} groups for {len(mu)} windows.")
-        self.posterior_group = group.to(self.copula_mean.device)
+        stored = torch.cat(groups) if groups else torch.empty(0, dtype=torch.long)
+        self.posterior_group = stored.to(self.copula_mean.device)
         self.posterior_mu = mu.to(self.copula_mean.device)
         self.posterior_log_var = log_var.to(self.copula_mean.device)
         z = mu + torch.exp(0.5 * log_var) * torch.randn_like(mu)
@@ -563,7 +594,9 @@ class VAECopula(nn.Module):
             group: Reuse only the stored windows of this group (ticker), see
                 :meth:`fit_latent_sampler`. The posterior sampler then takes z and the
                 regime from that group, the prior sampler only the regime. The copula
-                is fitted to all groups together and ignores it.
+                is fitted to all groups together, so there it only sets the decoder's
+                group input (if ``num_groups`` > 0). With None, windows come from all
+                groups at their training frequency.
 
         Returns:
             Synthetic sequences, shape (num_samples, seq_length, input_dim).
@@ -587,6 +620,10 @@ class VAECopula(nn.Module):
         if sampler == "copula" and not bool(self.copula_fitted):
             raise RuntimeError("Copula not fitted; call fit_latent_sampler() first.")
 
+        if self.num_groups and len(self.posterior_group) == 0 and group is None:
+            raise RuntimeError("No stored groups; pass `group` or call fit_latent_sampler().")
+        if self.num_groups and group is not None and not 0 <= group < self.num_groups:
+            raise ValueError(f"Unknown group {group}; the model has {self.num_groups}.")
         members = None
         if group is not None and sampler != "copula":
             members = torch.nonzero(self.posterior_group.cpu() == group).squeeze(1)
@@ -599,7 +636,7 @@ class VAECopula(nn.Module):
                 return torch.randint(0, n_stored, (num_samples,))
             return members[torch.randint(0, len(members), (num_samples,))]
 
-        regime = None
+        regime = idx = None
         if self.regime_driver is not None and sampler != "copula":
             if len(self.posterior_regime) == 0:
                 raise RuntimeError("No stored regimes; call fit_latent_sampler() first.")
@@ -621,7 +658,13 @@ class VAECopula(nn.Module):
             if self.regime_driver is not None:
                 idx = pick(len(self.posterior_regime))
                 regime = self.posterior_regime[idx].to(device)
-        z = self._condition(z, regime)
+        groups = None
+        if self.num_groups and group is not None:
+            groups = torch.full((num_samples,), group, device=device)
+        elif self.num_groups:  # the group of each reused window, else drawn at random
+            idx = pick(len(self.posterior_group)) if idx is None else idx
+            groups = self.posterior_group[idx].to(device)
+        z = self._condition(z, regime, groups)
         if self.recon_loss != "gaussian":
             return self.decoder(z)
         return self.from_model_space(self.decoder.sample(z))

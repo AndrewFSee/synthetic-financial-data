@@ -690,6 +690,12 @@ def test_regime_to_heads_feeds_regime_into_output_heads():
     assert VAECopula(regime_to_heads=True, **kwargs).decoder.head_inputs == 0
 
 
+def _grouped_loader(groups, data=None, **kwargs):
+    data = torch.randn(len(groups), 10, 2) if data is None else data
+    dataset = torch.utils.data.TensorDataset(data, torch.tensor(groups))
+    return torch.utils.data.DataLoader(dataset, batch_size=16, **kwargs)
+
+
 @pytest.mark.parametrize("sampler", ["posterior", "prior"])
 def test_generate_from_one_group(sampler):
     """``group`` limits the reused training windows to that ticker's."""
@@ -697,13 +703,11 @@ def test_generate_from_one_group(sampler):
         input_dim=2, hidden_dim=8, latent_dim=3, seq_length=10, num_layers=1, regime_driver=0
     )
     groups = [0] * 30 + [1] * 10
-    vae.fit_latent_sampler(
-        torch.utils.data.DataLoader(torch.randn(40, 10, 2), batch_size=16), groups=groups
-    )
+    vae.fit_latent_sampler(_grouped_loader(groups))
     vae.posterior_regime = torch.tensor(groups, dtype=torch.float32)
     seen = []
     condition = vae._condition
-    vae._condition = lambda z, regime: seen.append(regime) or condition(z, regime)
+    vae._condition = lambda z, regime, g: seen.append(regime) or condition(z, regime, g)
     for group in (0, 1):
         assert vae.generate(200, sampler=sampler, group=group).shape == (200, 10, 2)
         assert (seen[-1] == group).all()
@@ -715,11 +719,8 @@ def test_generate_from_one_group(sampler):
 
 def test_groups_round_trip_and_older_state_dict():
     kwargs = dict(input_dim=2, hidden_dim=8, latent_dim=3, seq_length=10, num_layers=1)
-    loader = torch.utils.data.DataLoader(torch.randn(40, 10, 2), batch_size=16)
     vae = VAECopula(**kwargs)
-    with pytest.raises(ValueError, match="3 groups for 40 windows"):
-        vae.fit_latent_sampler(loader, groups=[0, 0, 1])
-    vae.fit_latent_sampler(loader, groups=[0] * 25 + [1] * 15)
+    vae.fit_latent_sampler(_grouped_loader([0] * 25 + [1] * 15))
     other = VAECopula(**kwargs)
     other.load_state_dict(vae.state_dict())
     assert torch.equal(other.posterior_group, vae.posterior_group)
@@ -729,3 +730,53 @@ def test_groups_round_trip_and_older_state_dict():
     fresh.load_state_dict(old)
     assert len(fresh.posterior_group) == 0
     assert fresh.generate(5).shape == (5, 10, 2)
+
+
+@pytest.mark.parametrize("sampler", ["posterior", "copula", "prior"])
+def test_group_conditioning_learns_group_differences(sampler):
+    """Two groups with opposite means: samples follow ``group``, even from pooled latents."""
+    torch.manual_seed(0)
+    groups = [0] * 200 + [1] * 200
+    sign = torch.tensor([1.0, -1.0]).repeat_interleave(200)[:, None, None]
+    data = 0.3 * torch.randn(400, 10, 2) + sign
+    loader = _grouped_loader(groups, data, shuffle=True)
+    vae = VAECopula(
+        input_dim=2,
+        hidden_dim=16,
+        latent_dim=3,
+        seq_length=10,
+        num_layers=1,
+        dropout=0.0,
+        regime_driver=0,
+        regime_to_heads=True,
+        correlated_noise=True,
+        kl_weight=5.0,
+        num_groups=2,
+    )
+    vae.training_step(
+        loader,
+        torch.optim.Adam(vae.parameters(), lr=1e-2),
+        epochs=20,
+        kl_weight=5.0,  # keep the group out of the latent
+        kl_annealing=False,
+    )
+    assert vae.calibrate_cross_feature_noise(loader, steps=5) is not None
+    vae.fit_latent_sampler(loader)
+    assert vae.generate(300, sampler=sampler, group=0).mean() > 0.7
+    assert vae.generate(300, sampler=sampler, group=1).mean() < -0.7
+    means = vae.generate(300, sampler=sampler).mean(dim=(1, 2))  # no group: a mix of both
+    assert 0.3 < (means > 0).float().mean() < 0.7
+    with pytest.raises(ValueError):
+        vae.generate(5, sampler=sampler, group=2)
+
+
+def test_group_conditioning_needs_the_group():
+    vae = VAECopula(
+        input_dim=2, hidden_dim=8, latent_dim=3, seq_length=10, num_layers=1, num_groups=2
+    )
+    x = torch.randn(4, 10, 2)
+    with pytest.raises(ValueError, match="pass `group`"):
+        vae.negative_elbo(x)
+    assert vae.negative_elbo(x, group=torch.tensor([0, 1, 1, 0]))[0].isfinite()
+    with pytest.raises(RuntimeError, match="No stored groups"):
+        vae.generate(5, sampler="prior")

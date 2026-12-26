@@ -212,23 +212,27 @@ def test_train_on_several_tickers(model, tmp_path):
 
 
 def test_vae_groups_follow_the_ticker_order(tmp_path):
-    """Stored windows are labelled with the ticker they came from."""
+    """Stored windows are labelled with the ticker they came from, and re-encode the same."""
     config = _write_config(tmp_path, "vae_copula", tickers=("AAA", "BBB"))
+    cfg = yaml.safe_load(config.read_text())
+    cfg["model"]["ticker_conditioning"] = True
+    config.write_text(yaml.safe_dump(cfg))
     train.main(["--model", "vae_copula", "--config", str(config), "--tickers", "AAA", "BBB"])
     payload = torch.load(tmp_path / "ckpt" / "vae_copula_AAA+BBB.pt", weights_only=True)
     state = payload["model_state_dict"]
-    start = 0
+    assert payload["model_kwargs"]["num_groups"] == 2
     model, _ = load_checkpoint(tmp_path / "ckpt" / "vae_copula_AAA+BBB.pt")
     for i, ticker in enumerate(("AAA", "BBB")):
         with np.load(tmp_path / "processed" / "AAA+BBB" / f"{ticker}_windows.npz") as z:
             windows = torch.tensor(z["train"])
-        stop = start + len(windows)
-        assert (state["posterior_group"][start:stop] == i).all()
         with torch.no_grad():
-            mu, _ = model.encoder(model.to_model_space(windows))
-        torch.testing.assert_close(state["posterior_mu"][start:stop], mu, atol=1e-4, rtol=1e-4)
-        start = stop
-    assert start == len(state["posterior_group"])
+            group = torch.full((len(windows),), i)
+            mu, _ = model.encode(model.to_model_space(windows), group)
+        stored = state["posterior_mu"][state["posterior_group"] == i]
+        assert len(stored) == len(mu)  # stored in shuffled order
+        exact = "donot_use_mm_for_euclid_dist"
+        nearest = torch.cdist(mu, stored, compute_mode=exact).min(dim=1).values
+        assert nearest.max() < 1e-3 * mu.std()
 
 
 def test_generate_from_checkpoint_without_tickers_entry(tmp_path):
