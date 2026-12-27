@@ -16,6 +16,10 @@ models don't know tickers, so their files differ only in scale.
 ``--volatility 40`` (VAE only) makes windows whose realized volatility is 40% a year, and
 ``--volatility 20 60`` spreads them evenly over that range. By default each window takes
 the volatility of a random training window.
+
+``--joint`` (VAE trained on several tickers) makes the tickers move together: window ``i`` of
+every file covers the same synthetic days. The files are named
+``<model>_<run>_joint_<TICKER>.npz``.
 """
 
 from __future__ import annotations
@@ -71,6 +75,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="VAE: annualized volatility of the windows in percent, one value or LOW HIGH "
         "(default: as in the training windows)",
     )
+    parser.add_argument(
+        "--joint",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="VAE: make the tickers move together (window i of every file covers the same days)",
+    )
     parser.add_argument("--batch-size", type=int, default=500)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -100,11 +110,7 @@ def sample_model(
             volatility,
             device,
             temperature=gen_cfg.get("temperature", 1.0),
-            sampler=(
-                gen_cfg.get("latent_sampler", "auto")
-                if gen_cfg.get("use_copula", True)
-                else "prior"
-            ),
+            sampler=latent_sampler(gen_cfg),
             group=group,
         )
     if name == "vae_copula":
@@ -128,6 +134,11 @@ def sample_model(
         ddim_steps=gen_cfg.get("ddim_steps", 50),
         device=device,
     )
+
+
+def latent_sampler(gen_cfg: dict) -> str:
+    """The VAE's latent sampler; the older ``use_copula: false`` means "prior"."""
+    return gen_cfg.get("latent_sampler", "auto") if gen_cfg.get("use_copula", True) else "prior"
 
 
 def volatility_targets(
@@ -158,6 +169,39 @@ def volatility_targets(
     return (low + (high - low) * torch.rand(n)) / to_percent
 
 
+def sample_joint(
+    model,
+    tickers: Sequence[str],
+    trained: Sequence[str],
+    n: int,
+    gen_cfg: dict,
+    device,
+    batch_size: int,
+) -> dict:
+    """Draw ``n`` scaled windows per ticker that cover the same synthetic days."""
+    if len(tickers) < 2 or not hasattr(model, "generate_joint"):
+        raise ValueError(
+            "--joint needs a VAE trained on several tickers, and at least two of them."
+        )
+    chunks = [
+        model.generate_joint(
+            min(batch_size, n - start),
+            [trained.index(t) for t in tickers],
+            device,
+            temperature=gen_cfg.get("temperature", 1.0),
+            sampler=latent_sampler(gen_cfg),
+        ).cpu()
+        for start in range(0, n, batch_size)
+    ]
+    windows = torch.cat(chunks, dim=1).numpy()
+    if model.regime_driver is not None:
+        returns = windows[..., model.regime_driver].reshape(len(tickers), -1)
+        between = ~np.eye(len(tickers), dtype=bool)
+        average = np.corrcoef(returns)[between].mean()
+        logger.info("Average correlation between the tickers' returns: %.2f", average)
+    return dict(zip(tickers, windows))
+
+
 def main(argv=None) -> None:
     args = parse_args(argv)
     setup_logging(level=args.log_level)
@@ -173,6 +217,7 @@ def main(argv=None) -> None:
         "temperature": args.temperature,
         "latent_sampler": args.latent_sampler,
         "volatility": args.volatility,
+        "joint": args.joint,
     }
     gen_cfg.update({k: v for k, v in overrides.items() if v is not None})
     if args.no_copula:
@@ -197,14 +242,28 @@ def main(argv=None) -> None:
     data_cfg = payload["config"].get("data", {})
     output_dir = Path(args.output_dir or data_cfg.get("synthetic_dir", "data/synthetic"))
     output_dir.mkdir(parents=True, exist_ok=True)
-    stem = args.output_name or "{}_{}".format(name, data.get("ticker", "synthetic"))
+    joint = gen_cfg.get("joint", False)
+    stem = args.output_name or "{}_{}{}".format(
+        name, data.get("ticker", "synthetic"), "_joint" if joint else ""
+    )
     several = len(trained) > 1
     percent = gen_cfg.get("volatility")
     if isinstance(percent, (int, float)):
         percent = [percent]
+    joint_windows = {}
+    if joint:
+        try:
+            if percent is not None:
+                raise ValueError("--joint and --volatility can't be combined.")
+            joint_windows = sample_joint(
+                model, tickers, list(trained), num_samples, gen_cfg, device, args.batch_size
+            )
+        except ValueError as exc:
+            logger.error("%s", exc)
+            sys.exit(1)
     for ticker in tickers:
         group = list(trained).index(ticker) if several else None
-        chunks = []
+        chunks = [joint_windows[ticker]] if joint else []
         try:
             targets = None
             if percent is not None:
@@ -212,7 +271,7 @@ def main(argv=None) -> None:
                 targets = volatility_targets(
                     percent, num_samples, model, trained[ticker], interval, group
                 )
-            for start in range(0, num_samples, args.batch_size):
+            for start in range(0, 0 if joint else num_samples, args.batch_size):
                 n = min(args.batch_size, num_samples - start)
                 vol = None if targets is None else targets[start : start + n]
                 sample = sample_model(model, name, n, seq_length, gen_cfg, device, group, vol)

@@ -851,3 +851,109 @@ def test_generate_at_volatility_errors():
         vae.generate_at_volatility(torch.ones(5), sampler="copula")
     with pytest.raises(ValueError, match="regime_conditioning"):
         _volatility_vae().generate_at_volatility(torch.ones(5))
+
+
+def _joint_data(n_days=400, t=10, rho=0.8, first_day=(0, 0, 150)):
+    """Three tickers whose returns share a common factor; the third starts later."""
+    rng = np.random.default_rng(0)
+    common = rng.standard_normal((n_days, 1))
+    returns = np.sqrt(rho) * common + np.sqrt(1 - rho) * rng.standard_normal((n_days, 3))
+    windows, groups, dates = [], [], []
+    for k, first in enumerate(first_day):
+        for start in range(first, n_days - t + 1):
+            x = np.stack([returns[start : start + t, k], rng.standard_normal(t)], axis=1)
+            windows.append(x)
+            groups.append(k)
+            dates.append(start)
+    return torch.tensor(np.array(windows), dtype=torch.float32), groups, torch.tensor(dates)
+
+
+def _joint_vae(**kwargs):
+    torch.manual_seed(0)
+    windows, groups, dates = _joint_data()
+    vae = VAECopula(
+        input_dim=2,
+        hidden_dim=8,
+        latent_dim=3,
+        seq_length=10,
+        num_layers=1,
+        regime_driver=0,
+        num_groups=3,
+        **kwargs,
+    )
+    dataset = torch.utils.data.TensorDataset(windows, torch.tensor(groups))
+    loader = torch.utils.data.DataLoader(dataset, batch_size=128, shuffle=True)
+    optimizer = torch.optim.Adam(vae.parameters(), lr=1e-2)
+    vae.training_step(loader, optimizer, epochs=8, kl_annealing=False)
+    vae.fit_latent_sampler(torch.utils.data.DataLoader(dataset, batch_size=128))
+    vae.fit_joint_sampler(windows, dates)
+    return vae
+
+
+@pytest.mark.parametrize("noise", ["gaussian", "student_t"])
+def test_innovations_undo_sampling(noise):
+    """Decoder.innovations recovers the shocks that Decoder.sample was given."""
+    torch.manual_seed(0)
+    vae = VAECopula(
+        input_dim=3,
+        hidden_dim=8,
+        latent_dim=4,
+        seq_length=12,
+        num_layers=1,
+        noise=noise,
+        garch_noise=True,
+        correlated_noise=True,
+        magnitude_driver=0,
+    ).double()
+    with torch.no_grad():
+        vae.decoder.mix_lower.normal_(0, 0.5)
+        vae.decoder.coupling_raw.normal_(0, 0.5)
+        vae.decoder.noise_rho_raw.normal_(0, 0.5)
+        z, eps = torch.randn(6, 4).double(), torch.randn(6, 12, 3).double()
+        recovered, _ = vae.decoder.innovations(vae.decoder.sample(z, eps=eps), z)
+    torch.testing.assert_close(recovered, eps)
+
+
+def test_generate_joint_reproduces_the_correlation():
+    vae = _joint_vae(noise="student_t")
+    x = vae.generate_joint(1500, [2, 0])
+    assert x.shape == (2, 1500, 10, 2)
+    joint = np.corrcoef(x[..., 0].reshape(2, -1).numpy())[0, 1]
+    noise = np.corrcoef(x[..., 1].reshape(2, -1).numpy())[0, 1]
+    assert 0.65 < joint < 0.9  # 0.8 in the data
+    assert abs(noise) < 0.1  # the second feature is independent
+    # Each ticker on its own is distributed as without joint generation.
+    alone = vae.generate(1500, group=0)[..., 0]
+    assert abs(x[1, ..., 0].std() / alone.std() - 1) < 0.05
+
+
+def test_joint_sampler_uses_shared_dates_only():
+    vae = _joint_vae()
+    for k in range(3):  # a ticker's own shocks stay independent
+        block = vae.joint_corr[:, 2 * k : 2 * k + 2, 2 * k : 2 * k + 2]
+        torch.testing.assert_close(block, torch.eye(2).expand_as(block), atol=1e-5, rtol=0)
+    assert (vae.joint_index[2, :150] == -1).all() and (vae.joint_index[2, 150:] >= 0).all()
+    used, condition = [], vae._condition
+    vae._condition = lambda z, r, g: used.append(r) or condition(z, r, g)
+    vae.generate_joint(300, [0, 2])
+    late = vae.posterior_regime[vae.joint_index[0, 150:]]
+    assert torch.isin(used[0], late).all()
+    vae.joint_index[0, 150:] = -1
+    with pytest.raises(ValueError, match="in common"):
+        vae.generate_joint(5, [0, 2])
+
+
+def test_joint_sampler_state_round_trip():
+    vae = _joint_vae()
+    kwargs = dict(input_dim=2, hidden_dim=8, latent_dim=3, seq_length=10, num_layers=1)
+    other = VAECopula(regime_driver=0, num_groups=3, **kwargs)
+    with pytest.raises(ValueError, match="retrain"):
+        other.generate_joint(5, [0, 1], sampler="prior")
+    other.load_state_dict(vae.state_dict())
+    assert torch.equal(other.joint_corr, vae.joint_corr)
+    assert other.generate_joint(5, [0, 1]).shape == (2, 5, 10, 2)
+    with pytest.raises(ValueError, match="copula"):
+        other.generate_joint(5, [0, 1], sampler="copula")
+    # Checkpoints from before joint generation lack its buffers.
+    old = {k: v for k, v in vae.state_dict().items() if not k.startswith("joint_")}
+    VAECopula(regime_driver=0, num_groups=3, **kwargs).load_state_dict(old)

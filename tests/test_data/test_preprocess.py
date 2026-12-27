@@ -264,6 +264,25 @@ def test_preprocess_many_splits_by_date():
     assert max(w.max() for w in days["val"]) < min(w.min() for w in days["test"]) - 0.5
 
 
+def test_preprocess_many_dates_line_up_tickers():
+    """Windows with the same ``train_dates`` cover the same days; -1 marks a gap."""
+    full, late = _ticker_frame(n=400), _ticker_frame(start="2020-06-01", n=292, seed=1)
+    late = late.drop(late.index[100])
+    for df in (full, late):
+        df["Day"] = (df.index - pd.Timestamp("2020-01-01")).days.astype(float)
+    many = preprocess_many({"FULL": full, "LATE": late}, window_size=20, feature_cols=["Day"])
+    first, days = {}, {}
+    for t, d in many["tickers"].items():
+        first[t] = d["train_dates"]
+        days[t] = invert_scaling(d["train"], d["scaler_params"])[..., 0]
+        assert len(first[t]) == len(days[t])
+    assert (first["FULL"] >= 0).all()
+    assert (first["LATE"] == -1).sum() == 19  # every window with a row on both sides of the gap
+    shared, a, b = np.intersect1d(first["FULL"], first["LATE"], return_indices=True)
+    assert len(shared) == (first["LATE"] >= 0).sum()
+    np.testing.assert_allclose(days["FULL"][a], days["LATE"][b], atol=1e-2)
+
+
 def test_preprocess_many_names_the_ticker_without_training_rows():
     frames = {"OLD": _ticker_frame(n=500), "NEW": _ticker_frame(start="2021-08-02", n=90)}
     with pytest.raises(ValueError, match="NEW has only"):

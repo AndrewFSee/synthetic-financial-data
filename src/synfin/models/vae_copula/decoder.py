@@ -266,6 +266,44 @@ class Decoder(nn.Module):
         )
         return -log_density - 0.5 * math.log(2 * math.pi)
 
+    def innovations(self, x: Tensor, z: Tensor) -> Tuple[Tensor, Tensor]:
+        """Undo :meth:`sample`: the independent shocks ``eps`` that turn ``z`` into ``x``.
+
+        Args:
+            x: Sequences, shape (batch, seq_length, output_dim).
+            z: Latent vectors, shape (batch, latent_dim).
+
+        Returns:
+            Tuple ``(eps, log_scale)``: the shocks (unit variance, independent over steps
+            and features under the model) and log|dx/deps| per element, both shaped like
+            ``x``.
+        """
+        mean, log_var = self.forward_dist(z)
+        e = (x - mean) * torch.exp(-0.5 * log_var)  # standardized residuals
+        rho = self.noise_rho()
+        scale = 1.0 - rho.pow(2)
+        xi = torch.cat([e[:, :1], (e[:, 1:] - rho * e[:, :-1]) / torch.sqrt(scale)], dim=1)
+        after_first = (torch.arange(x.shape[1], device=x.device) > 0).to(x.dtype)[:, None]
+        ar_term = 0.5 * torch.log(scale) * after_first  # (seq_length, output_dim)
+        log_scale = 0.5 * log_var + ar_term
+        if self.garch_raw is not None:
+            g = self._garch_scales(xi)
+            log_scale = log_scale + 0.5 * torch.log(g)
+            xi = xi / torch.sqrt(g)
+        coupling = self.magnitude_coupling()
+        if coupling is not None:
+            # eta_f = s_f * eps_f + c_f * h(eta_driver): recover the independent eps_f.
+            h = self._standardized_magnitude(xi[..., self.magnitude_driver])[..., None]
+            s = torch.sqrt(1.0 - coupling.pow(2))
+            xi = (xi - coupling * h) / s
+            log_scale = log_scale + torch.log(s)
+        L = self.noise_mixing()
+        if L is not None:
+            # xi = L eps: recover the independent eps; Jacobian log|det L| per step.
+            xi = torch.linalg.solve_triangular(L, xi.unsqueeze(-1), upper=False).squeeze(-1)
+            log_scale = log_scale + torch.log(torch.diagonal(L))
+        return xi, log_scale
+
     def nll(self, x: Tensor, z: Tensor) -> Tensor:
         """Negative log-likelihood of ``x`` given ``z``, averaged per element.
 
@@ -281,38 +319,21 @@ class Decoder(nn.Module):
         Returns:
             Scalar mean NLL per data element.
         """
-        mean, log_var = self.forward_dist(z)
-        e = (x - mean) * torch.exp(-0.5 * log_var)  # standardized residuals
-        rho = self.noise_rho()
-        scale = 1.0 - rho.pow(2)
-        xi = torch.cat([e[:, :1], (e[:, 1:] - rho * e[:, :-1]) / torch.sqrt(scale)], dim=1)
-        after_first = (torch.arange(x.shape[1], device=x.device) > 0).to(x.dtype)[:, None]
-        ar_term = 0.5 * torch.log(scale) * after_first  # (seq_length, output_dim)
-        nll = 0.5 * log_var + ar_term
-        if self.garch_raw is not None:
-            g = self._garch_scales(xi)
-            nll = nll + 0.5 * torch.log(g)
-            xi = xi / torch.sqrt(g)
-        coupling = self.magnitude_coupling()
-        if coupling is not None:
-            # eta_f = s_f * eps_f + c_f * h(eta_driver): recover the independent eps_f.
-            h = self._standardized_magnitude(xi[..., self.magnitude_driver])[..., None]
-            s = torch.sqrt(1.0 - coupling.pow(2))
-            xi = (xi - coupling * h) / s
-            nll = nll + torch.log(s)
-        L = self.noise_mixing()
-        if L is not None:
-            # xi = L eps: recover the independent eps; Jacobian log|det L| per step.
-            xi = torch.linalg.solve_triangular(L, xi.unsqueeze(-1), upper=False).squeeze(-1)
-            nll = nll + torch.log(torch.diagonal(L))
-        return (nll + self._innovation_nll(xi)).mean()
+        eps, log_scale = self.innovations(x, z)
+        return (log_scale + self._innovation_nll(eps)).mean()
 
-    def sample(self, z: Tensor) -> Tensor:
-        """Draw sequences from the observation model given ``z``."""
+    def sample(self, z: Tensor, eps: Optional[Tensor] = None) -> Tensor:
+        """Draw sequences from the observation model given ``z``.
+
+        ``eps`` replaces the independent shocks (see :meth:`innovations`), e.g. with shocks
+        that are correlated between sequences; shape (batch, seq_length, output_dim).
+        """
         mean, log_var = self.forward_dist(z)
         rho = self.noise_rho()
         df = self.noise_df()
-        if df is None:
+        if eps is not None:
+            pass
+        elif df is None:
             eps = torch.randn_like(mean)
         else:
             t = torch.distributions.StudentT(df).sample(mean.shape[:-1])

@@ -218,7 +218,16 @@ def main(argv=None) -> None:
         history = _train_timegan(model, train_loader, train_cfg, device)
     elif args.model == "vae_copula":
         history = _train_vae(model, train_loader, val_loader, train_cfg, device, log_dir)
-        model.fit_latent_sampler(train_loader, device=device)
+        if with_groups:  # in ticker and date order, to line up the windows of the same days
+            ordered = DataLoader(dataset(train_windows, "train"), batch_size=1024)
+            model.fit_latent_sampler(ordered, device=device)
+            if model.regime_driver is not None:
+                dates = np.concatenate([d["train_dates"] for d in per_ticker.values()])
+                model.fit_joint_sampler(
+                    torch.from_numpy(train_windows), torch.from_numpy(dates), device=device
+                )
+        else:
+            model.fit_latent_sampler(train_loader, device=device)
     else:
         history = _train_diffusion(model, train_loader, val_loader, train_cfg, device, log_dir)
 

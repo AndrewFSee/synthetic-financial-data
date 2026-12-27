@@ -430,8 +430,11 @@ def preprocess_many(
 
     Returns:
         Dict with ``feature_cols``, ``feature_set`` and ``tickers``, which maps each
-        ticker to its ``train``, ``val`` and ``test`` windows, ``scaler_params`` and
-        ``log_volume_base``.
+        ticker to its ``train``, ``val`` and ``test`` windows, ``scaler_params``,
+        ``log_volume_base`` and ``train_dates``: for each training window, the position of
+        its first day in the calendar of all tickers, or -1 if the ticker has no data for
+        some calendar day within the window. Windows of different tickers with the same
+        position cover the same days.
     """
     if not frames:
         raise ValueError("No tickers given.")
@@ -475,7 +478,10 @@ def preprocess_many(
             part[cols] = part[cols].to_numpy(dtype=float) / scale - center
             windows.append(_windows_or_empty(part, window_size, cols, stride))
         train_df = split[0]
+        days = calendar.get_indexer(train_df.index)
+        first, last = days[: len(days) - window_size + 1 : stride], days[window_size - 1 :: stride]
         out[ticker] = {
+            "train_dates": np.where(last - first == window_size - 1, first, -1),
             "train": windows[0],
             "val": windows[1],
             "test": windows[2],

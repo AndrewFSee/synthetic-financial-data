@@ -276,7 +276,7 @@ synfin-evaluate \
 
 - The train/val/test split uses the same dates for every ticker, so one ticker's training rows never overlap another's test period.
 - Each ticker is scaled by its own volatility, and samples are un-scaled the same way. This needs `normalization: zscore`.
-- No window mixes tickers, and each generated window is for one ticker: the model doesn't learn how tickers move together.
+- The network sees one ticker at a time, so by default the generated tickers are unrelated to each other. With the VAE, `synfin-generate --joint` makes them [move together](#3-generate-synthetic-data).
 - Only the VAE knows which ticker it is generating: the ticker is an input to its encoder and decoder (`ticker_conditioning`), and its default sampler reuses that ticker's training windows. The other models draw from the pool, so their files differ between tickers only in scale.
 - With more than five tickers the name is shortened, e.g. `AAPL+9more-1a2b3c`.
 
@@ -338,6 +338,34 @@ synfin-generate --checkpoint checkpoints/vae_copula_AAPL.pt --volatility 20 60  
 - Turbulent windows are less spiky than real ones. Around the 90th percentile of volatility, excess kurtosis within a window is about 0.9 for a model per ticker and 1.5 for the 30-ticker model, against 2.3 in real data (4 tickers, 1 seed): more of the volatility is spread over the whole window, and less comes from one or two big days. Default samples of the same volatility are closer but also too low (1.2 and 1.8).
 - Very calm windows sit closer to the training data. For the 30-ticker model at the lowest training volatility, memorization is about 13%, against 7% by default. Adding `--latent-sampler prior` brings it to 5%. The `copula` sampler can't take a volatility.
 - `synfin-evaluate` compares with all real windows, so expect a lower realism score when you choose the volatility.
+
+**Stocks that move together (VAE only).** For a model trained on several tickers, `--joint` generates them as one market: window `i` of every ticker's file covers the same synthetic days.
+
+```bash
+synfin-train --model vae_copula --tickers AAPL MSFT JPM
+synfin-generate --checkpoint checkpoints/vae_copula_AAPL+MSFT+JPM.pt --joint   # writes ..._joint_AAPL.npz, etc.
+```
+
+All tickers take their market conditions from the same training period, and their daily shocks are correlated as in the training data, more strongly on turbulent days. For 25 large US companies (one 30-ticker model, mean of 3 seeds, 1,500 joint windows each):
+
+| | Real (training period) | Without `--joint` | With `--joint` |
+|---|---|---|---|
+| Average return correlation | 0.41 | 0.00 | **0.34** |
+| … in the calmest quarter of windows | 0.17 | 0.00 | **0.17** |
+| … in the most turbulent 5% | 0.68 | 0.00 | **0.50** |
+| Average volume correlation | 0.34 | 0.00 | **0.29** |
+| Volatility of an equal-weight portfolio* | 0.66 | 0.19 | **0.57** |
+| Its worst day in 100* | −1.86 | −0.48 | **−1.60** |
+| Its worst day in 1,000* | −6.15 | −0.72 | **−4.13** |
+
+\* In units of one stock's daily standard deviation, with every stock scaled to the same volatility.
+
+- **Crashes are still too mild.** Correlations in the most turbulent windows, and the worst portfolio days, fall short of the real ones. Don't rely on it for extreme portfolio losses.
+- **Each stock on its own is as realistic as before:** realism is 0.899 with `--joint` and 0.901 without (8 tickers), with the same memorization rate.
+- **The correlations are those of the training period,** which includes March 2020. In the calmer test period the real average was only 0.15.
+- **Only shared periods are used.** Tickers with short histories limit the choice: all 30 tickers together have 221 training windows in common, against 1,717 for the 25 with full histories. Pick tickers with `--tickers`.
+- It needs a model trained with this version; older checkpoints have to be retrained. It works with the `posterior` (default) and `prior` samplers, but `prior` weakens the links (average correlation 0.26). It can't be combined with `--volatility` yet.
+- `synfin-evaluate` scores one ticker at a time, so it doesn't measure how well they move together. `synfin-generate` prints the average return correlation.
 
 ### 4. Evaluate quality
 

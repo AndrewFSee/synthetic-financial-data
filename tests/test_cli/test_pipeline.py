@@ -289,6 +289,39 @@ def test_generate_with_chosen_volatility(tmp_path):
     assert not list(tmp_path.glob("bad*"))
 
 
+def test_generate_jointly(tmp_path):
+    """With --joint, window i of every ticker's file covers the same days."""
+    config = _write_config(tmp_path, "vae_copula", tickers=("AAA", "BBB"))
+    a = pd.read_parquet(tmp_path / "raw" / "AAA_1d.parquet")
+    b = pd.read_parquet(tmp_path / "raw" / "BBB_1d.parquet")
+    prices = ["Open", "High", "Low", "Close"]
+    ratio = (a["Close"] ** 0.8).to_numpy()[:, None]
+    b[prices] = b[prices].to_numpy() ** 0.6 * ratio  # BBB now follows AAA
+    b.to_parquet(tmp_path / "raw" / "BBB_1d.parquet")
+    cfg = yaml.safe_load(config.read_text())
+    cfg["model"].update(regime_conditioning=True, ticker_conditioning=True)
+    config.write_text(yaml.safe_dump(cfg))
+    train.main(["--model", "vae_copula", "--config", str(config), "--tickers", "AAA", "BBB"])
+    ckpt = str(tmp_path / "ckpt" / "vae_copula_AAA+BBB.pt")
+
+    def correlation(stem, *args):
+        out = ["--output-dir", str(tmp_path), "--num-samples", "250", "--batch-size", "100"]
+        generate.main(["--checkpoint", ckpt, *out, *args])
+        returns = []
+        for ticker in ("AAA", "BBB"):
+            with np.load(tmp_path / f"{stem}_{ticker}.npz") as z:
+                assert z["windows"].shape == (250, 16, 5)
+                returns.append(z["windows"][..., 0].ravel())
+        return np.corrcoef(returns)[0, 1]
+
+    assert abs(correlation("vae_copula_AAA+BBB")) < 0.1
+    assert correlation("vae_copula_AAA+BBB_joint", "--joint") > 0.4
+    base = ["--checkpoint", ckpt, "--output-dir", str(tmp_path / "bad"), "--joint"]
+    for args in (["--tickers", "AAA"], ["--volatility", "15"], ["--latent-sampler", "copula"]):
+        with pytest.raises(SystemExit):
+            generate.main(base + args)
+
+
 def test_volatility_needs_a_vae(tmp_path):
     config = _write_config(tmp_path, "diffusion")
     train.main(["--model", "diffusion", "--config", str(config)])
