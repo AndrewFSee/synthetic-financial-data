@@ -266,10 +266,11 @@ No model passes TSTR on AAPL: the average gap is 2 to 3 standard errors for all 
 - **The VAE gets the ticker as an input** to its encoder and decoder, and by default samples only from
   that ticker's training windows. The other models don't know the ticker.
 - **The network sees one ticker at a time.** For the VAE, `synfin-generate --joint` ties the tickers
-  together afterwards: they share the same training period, and their daily shocks are drawn with the
-  correlations measured on the training data, separately for calm and turbulent days. On 25 US stocks
-  the average return correlation is 0.34 (real 0.41; 0 without it), and each stock stays as realistic
-  on its own. Correlations in crashes are still too low (0.50 against 0.68). With `--volatility`, the
+  together afterwards: they share the same training period, and their daily shocks are correlated, separately
+  for calm, turbulent and crash days. The correlations are calibrated by simulation until the generated
+  returns match the training data. On 25 US stocks the average return correlation is 0.40 (real 0.41;
+  0 without it) and 0.67 in the most turbulent windows (real 0.68), and each stock stays as realistic
+  on its own. The very worst portfolio days are still about 20% too mild. With `--volatility`, the
   average volatility of the tickers is chosen, and correlations rise and fall with it.
 
 VAE, one model per ticker against one model trained on 30 tickers (mean of 3 seeds, 8 samples
@@ -335,8 +336,7 @@ better. Work to compare with:
 **Next steps for this repo:**
 - **More controllable generation** (CoFinDiff-style). The VAE's volatility and ticker can be chosen;
   the trend can't yet, and neither can anything in the diffusion models.
-- **Stronger links in crashes** for joint generation, and an evaluation that scores how stocks move
-  together.
+- **An evaluation of joint samples** that scores how stocks move together.
 
 ## How to run
 
