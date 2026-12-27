@@ -255,6 +255,48 @@ def test_generate_from_checkpoint_without_tickers_entry(tmp_path):
     np.testing.assert_array_equal(files[0][1], files[1][1])
 
 
+def test_generate_with_chosen_volatility(tmp_path):
+    """--volatility is annualized percent in each ticker's own units, whatever its scaling."""
+    config = _write_config(tmp_path, "vae_copula", tickers=("AAA", "BBB"))
+    raw = tmp_path / "raw" / "BBB_1d.parquet"
+    df = pd.read_parquet(raw)
+    df[["Open", "High", "Low", "Close"]] **= 1.2  # 1.2x the volatility of AAA
+    df.to_parquet(raw)
+    cfg = yaml.safe_load(config.read_text())
+    cfg["model"].update(regime_conditioning=True, ticker_conditioning=True)
+    config.write_text(yaml.safe_dump(cfg))
+    train.main(["--model", "vae_copula", "--config", str(config), "--tickers", "AAA", "BBB"])
+    ckpt = tmp_path / "ckpt" / "vae_copula_AAA+BBB.pt"
+
+    def run(name, *args):
+        argv = ["--checkpoint", str(ckpt), "--num-samples", "30", "--output-dir", str(tmp_path)]
+        generate.main(argv + ["--output-name", name, "--batch-size", "20", *args])
+        out = []
+        for ticker in ("AAA", "BBB"):
+            with np.load(tmp_path / f"{name}_{ticker}.npz") as z:
+                out.append(z["windows"][..., 0].std(axis=1) * np.sqrt(252) * 100)
+        return out
+
+    for vol in run("one", "--volatility", "17"):
+        assert vol.shape == (30,)
+        np.testing.assert_allclose(vol, 17, rtol=0.051)
+    for vol in run("range", "--volatility", "14", "20"):
+        assert 13 < vol.min() < 15.5 and 18.5 < vol.max() < 21.1
+    bad = (["20", "14"], ["0"], ["14", "17", "20"], ["17", "--latent-sampler", "copula"])
+    for args in bad + (["100000"],):
+        with pytest.raises(SystemExit):
+            run("bad", "--volatility", *args)
+    assert not list(tmp_path.glob("bad*"))
+
+
+def test_volatility_needs_a_vae(tmp_path):
+    config = _write_config(tmp_path, "diffusion")
+    train.main(["--model", "diffusion", "--config", str(config)])
+    argv = ["--checkpoint", str(tmp_path / "ckpt" / "diffusion_FAKE.pt"), "--volatility", "20"]
+    with pytest.raises(SystemExit):
+        generate.main(argv + ["--output-dir", str(tmp_path / "out")])
+
+
 def test_several_tickers_need_zscore(tmp_path):
     config = _write_config(tmp_path, "vae_copula", tickers=("A", "B"), normalization="minmax")
     with pytest.raises(SystemExit):

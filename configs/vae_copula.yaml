@@ -105,3 +105,6 @@ generation:
   # Note: the checkpoint stores each training window's posterior whichever you choose.
   latent_sampler: "posterior"
   temperature: 1.0            # latent spread multiplier
+  # Annualized volatility of every window in percent: one value, or [low, high] for an even
+  # spread. null: each window takes a random training window's. Not with "copula".
+  volatility: null

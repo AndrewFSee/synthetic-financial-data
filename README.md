@@ -326,6 +326,19 @@ The model is rebuilt from the checkpoint and its samples are un-scaled to the or
 
 Diffusion sampling and VAE copula/temperature settings come from the config's `generation:` section and can be overridden with flags.
 
+**Choosing the volatility (VAE only).** `--volatility` sets the annualized volatility of the windows, in percent. It works with any VAE trained with `regime_conditioning` (the default), without retraining:
+
+```bash
+synfin-generate --checkpoint checkpoints/vae_copula_AAPL.pt --volatility 40       # every window at 40%
+synfin-generate --checkpoint checkpoints/vae_copula_AAPL.pt --volatility 20 60    # spread evenly over 20-60%
+```
+
+- A window's volatility is the standard deviation of its daily log returns × √252. Every window lands within 5% of its target (38–42% for a target of 40%). Windows are redrawn until they match, never rescaled.
+- The command prints the volatility range of the training windows, so you can see what counts as calm or turbulent for that ticker (AAPL: 8% to 94%, median 22%). On 13 tickers the model covered the whole range and reached at least 1.5× the highest training volatility. It warns outside the range, where it has no real windows to learn from, and stops with an error if it can't reach the target.
+- Turbulent windows are less spiky than real ones. Around the 90th percentile of volatility, excess kurtosis within a window is about 0.9 for a model per ticker and 1.5 for the 30-ticker model, against 2.3 in real data (4 tickers, 1 seed): more of the volatility is spread over the whole window, and less comes from one or two big days. Default samples of the same volatility are closer but also too low (1.2 and 1.8).
+- Very calm windows sit closer to the training data. For the 30-ticker model at the lowest training volatility, memorization is about 13%, against 7% by default. Adding `--latent-sampler prior` brings it to 5%. The `copula` sampler can't take a volatility.
+- `synfin-evaluate` compares with all real windows, so expect a lower realism score when you choose the volatility.
+
 ### 4. Evaluate quality
 
 ```bash

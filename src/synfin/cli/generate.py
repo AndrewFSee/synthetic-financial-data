@@ -12,6 +12,10 @@ A checkpoint trained on several tickers gets one file per ticker,
 that ticker's scaler. The VAE takes the ticker as an input (``model.ticker_conditioning``)
 and its default sampler draws only from that ticker's training windows; the other
 models don't know tickers, so their files differ only in scale.
+
+``--volatility 40`` (VAE only) makes windows whose realized volatility is 40% a year, and
+``--volatility 20 60`` spreads them evenly over that range. By default each window takes
+the volatility of a random training window.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -32,6 +36,8 @@ from synfin.utils.logging import setup_logging
 from synfin.utils.seed import seed_everything
 
 logger = logging.getLogger(__name__)
+
+BARS_PER_YEAR = {"1d": 252, "1wk": 52, "1mo": 12}
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -56,6 +62,15 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=None,
         help="VAE latent sampler (default: config generation.latent_sampler)",
     )
+    parser.add_argument(
+        "--volatility",
+        type=float,
+        nargs="+",
+        default=None,
+        metavar="PERCENT",
+        help="VAE: annualized volatility of the windows in percent, one value or LOW HIGH "
+        "(default: as in the training windows)",
+    )
     parser.add_argument("--batch-size", type=int, default=500)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -65,11 +80,33 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 @torch.no_grad()
 def sample_model(
-    model, name: str, n: int, seq_length: int, gen_cfg: dict, device, group: Optional[int] = None
+    model,
+    name: str,
+    n: int,
+    seq_length: int,
+    gen_cfg: dict,
+    device,
+    group: Optional[int] = None,
+    volatility: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Draw ``n`` scaled windows from a model (``group``: ticker index, VAE only)."""
+    """Draw ``n`` scaled windows from a model.
+
+    VAE only: ``group`` is the ticker's index, ``volatility`` each window's scaled volatility.
+    """
     if name == "timegan":
         return model.generate(n, seq_length, device)
+    if volatility is not None:
+        return model.generate_at_volatility(
+            volatility,
+            device,
+            temperature=gen_cfg.get("temperature", 1.0),
+            sampler=(
+                gen_cfg.get("latent_sampler", "auto")
+                if gen_cfg.get("use_copula", True)
+                else "prior"
+            ),
+            group=group,
+        )
     if name == "vae_copula":
         return model.generate(
             n,
@@ -93,6 +130,34 @@ def sample_model(
     )
 
 
+def volatility_targets(
+    percent: Sequence[float], n: int, model, ticker_data: dict, interval: str, group
+) -> torch.Tensor:
+    """Annualized volatility in percent (one value or low, high) -> ``n`` scaled targets."""
+    low, high = percent[0], percent[-1]
+    if len(percent) > 2 or not 0 < low <= high:
+        raise ValueError("Give one positive volatility, or a low and a high one.")
+    if getattr(model, "regime_driver", None) is None:
+        raise ValueError("Only a VAE trained with regime_conditioning can take a volatility.")
+    if interval not in BARS_PER_YEAR:
+        raise ValueError(f"Can't annualize {interval} bars; use one of {list(BARS_PER_YEAR)}.")
+    # The volatility of the return feature in scaled units, over a year in percent.
+    scale = ticker_data["scaler"]["scale"][model.regime_driver]
+    to_percent = 100 * BARS_PER_YEAR[interval] ** 0.5 * scale
+    trained = model.training_volatility(group) * to_percent
+    lo, mid, hi = trained.min(), trained.median(), trained.max()
+    logger.info("Volatility in training: %.0f%% to %.0f%%, median %.0f%%", lo, hi, mid)
+    if low < lo or high > hi:
+        logger.warning(
+            "A volatility of %g%% is outside the training range (%.0f%% to %.0f%%): the model "
+            "has never seen it, so treat these windows with caution.",
+            low if low < lo else high,
+            lo,
+            hi,
+        )
+    return (low + (high - low) * torch.rand(n)) / to_percent
+
+
 def main(argv=None) -> None:
     args = parse_args(argv)
     setup_logging(level=args.log_level)
@@ -107,6 +172,7 @@ def main(argv=None) -> None:
         "ddim_steps": args.ddim_steps,
         "temperature": args.temperature,
         "latent_sampler": args.latent_sampler,
+        "volatility": args.volatility,
     }
     gen_cfg.update({k: v for k, v in overrides.items() if v is not None})
     if args.no_copula:
@@ -133,13 +199,27 @@ def main(argv=None) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = args.output_name or "{}_{}".format(name, data.get("ticker", "synthetic"))
     several = len(trained) > 1
+    percent = gen_cfg.get("volatility")
+    if isinstance(percent, (int, float)):
+        percent = [percent]
     for ticker in tickers:
         group = list(trained).index(ticker) if several else None
         chunks = []
-        for start in range(0, num_samples, args.batch_size):
-            n = min(args.batch_size, num_samples - start)
-            sample = sample_model(model, name, n, seq_length, gen_cfg, device, group)
-            chunks.append(sample.cpu().numpy())
+        try:
+            targets = None
+            if percent is not None:
+                interval = data_cfg.get("interval", "1d")
+                targets = volatility_targets(
+                    percent, num_samples, model, trained[ticker], interval, group
+                )
+            for start in range(0, num_samples, args.batch_size):
+                n = min(args.batch_size, num_samples - start)
+                vol = None if targets is None else targets[start : start + n]
+                sample = sample_model(model, name, n, seq_length, gen_cfg, device, group, vol)
+                chunks.append(sample.cpu().numpy())
+        except ValueError as exc:
+            logger.error("%s: %s", ticker, exc)
+            sys.exit(1)
         out = _to_output(np.concatenate(chunks), trained[ticker], data)
         path = output_dir / (f"{stem}_{ticker}.npz" if several else f"{stem}.npz")
         np.savez(path, **out)
