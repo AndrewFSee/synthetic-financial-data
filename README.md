@@ -16,7 +16,7 @@ It implements **four architectures** you can train and compare:
 | Model | Description | Status | Reference |
 |-------|-------------|--------|-----------|
 | **VAE + Copula** | Recurrent VAE conditioned on the volatility regime; Student-t + GARCH noise, correlated across features, with volume–volatility coupling; candle wicks modeled on a Box-Cox scale | **Recommended default** | Kingma & Welling 2014 |
-| **Diffusion-TS** | Transformer diffusion with trend/seasonal decomposition | Best stylized facts after the VAE; fails TSTR; slow to train | Yuan & Qiao, ICLR 2024 |
+| **Diffusion-TS** | Transformer diffusion with trend/seasonal decomposition | Close to the VAE when trained in full (500 epochs); slow to train | Yuan & Qiao, ICLR 2024 |
 | **Diffusion (DDPM)** | 1D U-Net denoising diffusion, v-prediction | Realistic single windows; weak clustering; fails TSTR | Ho et al., NeurIPS 2020 |
 | **TimeGAN** | Recurrent GAN with temporal supervision | Baseline only (see below) | Yoon et al., NeurIPS 2019 |
 
@@ -42,7 +42,9 @@ Same chronological split and evaluation for every model (see [Evaluation Methodo
 
 ¹ Mean over 10 draws of 1,000 windows from each of the 3 models. A single 1,000-window sample scatters by a standard deviation of 0.5–1.6 around it (see [Evaluation Methodology](#stylized-facts-score)); the other columns are single samples.
 
-**Read the headline score with its components.** Both diffusion models fail TSTR outright (gap > 4 standard errors): a volatility classifier trained on their data is no better than chance on real data, even though DDPM's individual windows are indistinguishable from real ones (discriminative 1.000). The VAE has the best realism and stylized-facts scores: every stylized fact is within about one standard error of real (the largest gap is regime dispersion, z = +1.0), including the tails, clustering, crash-level regimes and the volume–volatility link (z = −12 before magnitude coupling, ~0 now; the learned couplings of about +0.5 for volume and −0.08 for the ranges track the real same-day correlations). Its TSTR gap is about 3 standard errors on every seed (z = 3.0 / 3.2 / 3.0).
+**The Diffusion-TS column is a short run with an earlier loss.** Trained in full it scores much higher; see [Diffusion-TS trained in full](#diffusion-ts-trained-in-full).
+
+**Read the headline score with its components.** In these runs, both diffusion models fail TSTR outright (gap > 4 standard errors): a volatility classifier trained on their data is no better than chance on real data, even though DDPM's individual windows are indistinguishable from real ones (discriminative 1.000). The VAE has the best realism and stylized-facts scores: every stylized fact is within about one standard error of real (the largest gap is regime dispersion, z = +1.0), including the tails, clustering, crash-level regimes and the volume–volatility link (z = −12 before magnitude coupling, ~0 now; the learned couplings of about +0.5 for volume and −0.08 for the ranges track the real same-day correlations). Its TSTR gap is about 3 standard errors on every seed (z = 3.0 / 3.2 / 3.0).
 
 **Magnitude coupling is a trade-off on AAPL** (measured before correlated noise was added). Without it, the VAE's TSTR gaps are within noise (z = 0.6 / 1.9 / 0.9 over 3 seeds) and its realism score is higher (0.830 vs 0.787). With it, two of three seeds have significant TSTR gaps (z = 1.1 / 3.2 / 2.8). On MSFT and JPM the coupled model scores higher on every summary score. The AAPL TSTR cost isn't explained by lagged volume effects: coupling brings the lagged volume–volatility correlations *closer* to real. Coupling also clearly improves held-out likelihood (validation NLL 0.303 → 0.273). Set `magnitude_coupling: false` to trade the volume link back for AAPL-style TSTR.
 
@@ -82,6 +84,28 @@ These plots are a sanity check, not proof: averaging over time hides temporal st
 ² "Previous" and "default": mean over 10 draws of 1,000 windows per model; "independent": one sample.
 
 The default has the best realism and discriminative scores on both tickers and the most realistic wicks; the previous default keeps slightly better stylized-facts scores, mostly from its more frequent crash-level windows (extreme clustering and the top of the volatility distribution). Every stylized gap is within 2 standard errors; the largest are MSFT's 99th-percentile return size (z = −1.6) and JPM's volume–volatility correlation (z = −1.8, against −3.6 for the independent model). With overlapping windows, the top of the volatility distribution rests on one or two crash episodes, so it is noisy. MSFT's TSTR gap is negative on one seed: a classifier trained on its synthetic data beats one trained on real data, and the score penalizes |z| either way.
+
+#### Diffusion-TS trained in full
+
+The full configuration (500 epochs, about 3 minutes per ticker on a laptop RTX 5060) with four versions of the loss. Each number is the mean of 9 models: AAPL, MSFT and JPM with 3 seeds each, one sample of 2,000 windows per model. Every version includes the Fourier term, but with squared error it is proportional to the error over time (Parseval's theorem), so it changes almost nothing there.
+
+| | Earlier loss | **Default** (paper's equations) | L1, no weighting | L1 + weighting (authors' code) |
+|---|---|---|---|---|
+| Error | squared | squared | absolute | absolute |
+| Timestep weighting | no | yes | no | yes |
+| Realism score (6 components) | 0.870 | **0.892** | 0.784 | 0.793 |
+| Discriminative | 0.873 | **0.953** | 0.627 | 0.659 |
+| Stylized-facts score | 0.662 | **0.732** | 0.684 | 0.689 |
+| TSTR component | **0.791** | 0.755 | 0.684 | 0.686 |
+| Spread of returns, synthetic / real (1 is best) | 0.91 | **0.92** | 0.67 | 0.68 |
+| Mean upper wick, gap to real in standard deviations | −0.07 | **−0.05** | −0.25 | −0.24 |
+
+- **The paper and its code differ.** The equations use squared error; the published code uses absolute error. Absolute error scores worse than the earlier loss in all 9 pairs. It teaches the model the median of the clean signal, but the sampler needs the mean, so returns are too narrow and wicks too small. The full 1,000-step sampler (`--sampler ddpm`) doesn't fix this: the spread falls further, from 0.68 to 0.55 (one seed).
+- **The gain from the default is modest.** Averaged over 4 samples per model, realism rises from 0.854 to 0.881 (standard error 0.010; higher in 7 of 9 pairs). KS and MMD improve in all 9; TSTR doesn't improve.
+- **Most of the jump from the table above isn't the new loss.** On AAPL the earlier loss also scores 0.82 here, against 0.73 in that short run: this run trains far longer and includes a later fix to the sampler.
+- **Keep the default DDIM sampler.** On one seed, the 1,000-step sampler is far slower and lowers realism for every loss tested (0.87 to 0.72 for the default), mostly because the windows become easier to tell from real ones.
+- **The VAE is still slightly ahead**, at 0.904 on the same tickers, seeds and sample size. On AAPL the average TSTR gap is about 2 standard errors for both models.
+- **The volume–volatility link is too strong** (same-day correlation 0.47 vs 0.42 real).
 
 **Why TimeGAN is only a baseline:** on return data its recovery network produces smooth paths (lag-1 autocorrelation wrong in every channel), it partially mode-collapses, and it exaggerates the leverage effect about tenfold (−0.74 vs −0.065). A fair rescue would need roughly the paper's ~10,000 joint iterations (~750 epochs here). Its original benchmark used smooth price levels, not near-white-noise returns. It is kept, tested and documented as a reference point, but it isn't the default.
 
@@ -312,7 +336,7 @@ evaluation:
   tstr_task: "volatility"    # or "direction"
 ```
 
-Diffusion and VAE configs also set `gradient_clip`, `lr_scheduler` (`cosine` with `warmup_steps`, or `reduce_on_plateau`), `ema_decay` and `early_stopping_patience`. Early stopping is off for Diffusion-TS, whose validation loss was still reaching new lows at epochs 367–500. TimeGAN uses `lambda_e`, `lambda_s` and `gamma`.
+Diffusion and VAE configs also set `gradient_clip`, `lr_scheduler` (`cosine` with `warmup_steps`, or `reduce_on_plateau`), `ema_decay` and `early_stopping_patience`. Early stopping is off for Diffusion-TS, whose validation loss was still reaching new lows at epochs 220–500. Diffusion-TS also takes `loss_type` (`l2` or `l1`), `timestep_weighting` and `fourier_loss_weight` under `model`; the scale of `fourier_loss_weight` changed with the new loss, so drop an old `0.1` from your own configs to get the default. TimeGAN uses `lambda_e`, `lambda_s` and `gamma`.
 
 ---
 
