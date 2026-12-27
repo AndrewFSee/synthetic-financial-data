@@ -87,10 +87,14 @@ We don't just eyeball charts. The evaluation suite scores synthetic data on:
 
 ## What we found
 
-- **The VAE gives the most realistic data overall.** It has the best realism and stylized-facts scores
-  of the four models on Apple's daily data. The two diffusion models fool a neural-network
-  discriminator more often, but a classifier trained on their data does no better than chance on real
-  data. That usefulness test is hard for every model: the VAE comes closest, but still falls short.
+- **The VAE and Diffusion-TS give the most realistic data.** Trained in full on Apple, Microsoft and
+  JPMorgan, they are level on overall realism. The VAE reproduces the financial patterns best and stays
+  further from the real records, so it is the default. Diffusion-TS windows are harder to tell from
+  real ones.
+- **The plain diffusion model comes third.** Its single windows look very real, but calm and turbulent
+  periods don't cluster enough and extreme days are too rare.
+- **Usefulness is hard to measure here.** Even a classifier trained on real data barely beats chance on
+  the volatility test, so the scores on it are noisy for every model.
 - **One model for many stocks helps when a stock has little history.** For recently listed companies
   with under about 300 training windows (SNOW, PLTR, ABNB), a model trained on 30 stocks was more
   realistic than one trained on that stock alone. For stocks with a full ten years of data, a
@@ -179,8 +183,9 @@ near 0 at the last steps and made samples far too dispersed.
 - **Sampling**: full **DDPM** reverse chain *and* accelerated **DDIM**
   ([sampler.py](../src/synfin/models/diffusion/sampler.py)).
 
-Single windows are hard to tell from real ones, but volatility clustering is too weak and it fails
-TSTR.
+Trained in full, single windows are hard to tell from real ones, but volatility clustering is less than
+half as strong as in real data, tails are thin and returns vary about 18% too little. Average realism on
+AAPL, MSFT and JPM is 0.847, the lowest of the three main models.
 
 ## Model 3 — Diffusion-TS (Yuan & Qiao, ICLR 2024)
 
@@ -209,8 +214,9 @@ Sampling reuses the schedule constants but is derived for an **x0-parameterized*
 uses the closed-form posterior mean of `q(x_{t-1} | x_t, x̂_0)`, and DDIM recovers the implied noise
 from `x̂_0` before re-noising ([sampler.py](../src/synfin/models/diffusion_ts/sampler.py)).
 
-Trained in full (500 epochs), it comes close to the VAE: average realism on AAPL, MSFT and JPM is
-0.88–0.89, against 0.904. It is slow to train.
+Trained in full (500 epochs), it is level with the VAE: average realism on AAPL, MSFT and JPM is 0.891
+against 0.882, within the noise. Its stylized facts are weaker, mainly because it links volume to
+volatility too strongly. It is slow to train.
 
 ## Model 4 — TimeGAN (Yoon et al., NeurIPS 2019)
 
@@ -229,20 +235,20 @@ Three-phase training:
 
 ## Results on real data
 
-AAPL daily, 2015–2024. These are short CPU runs, so treat them as indicative; the
-[README](../README.md) has the full table, other tickers and the caveats.
+Daily data, 2015–2024, trained in full: averages over AAPL, MSFT and JPM, 3 seeds each and 8 samples per
+model. The [README](../README.md) has the full table and the caveats.
 
-| | VAE + Copula | DDPM | Diffusion-TS | TimeGAN |
-|---|---|---|---|---|
-| Realism score | **0.820** | 0.750 | 0.729 | 0.456 |
-| Stylized-facts score | **0.875** | 0.611 | 0.751 | 0.196 |
-| Discriminative score (1 = indistinguishable) | 0.883 | **1.000** | 0.719 | 0.000 |
-| TSTR gap in standard errors (0 is best) | **3.1** | 5.1 | 4.3 | 4.8 |
+| | VAE + Copula | DDPM | Diffusion-TS |
+|---|---|---|---|
+| Realism score | 0.882 | 0.847 | **0.891** |
+| Stylized-facts score | **0.861** | 0.591 | 0.764 |
+| Discriminative score (1 = indistinguishable) | 0.901 | **0.981** | 0.964 |
+| TSTR component | 0.594 | 0.607 | **0.713** |
 
-The Diffusion-TS column is a short run with an earlier loss. Trained in full, it scores much higher (see
-Model 3).
+The VAE and Diffusion-TS are level on realism (difference 0.009, standard error 0.011). TimeGAN was only
+run briefly on AAPL, where it scored 0.456.
 
-No model passes TSTR on AAPL: even the VAE's gap is about 3 standard errors.
+No model passes TSTR on AAPL: the average gap is 2 to 3 standard errors for all three.
 
 ## Training on several tickers
 
@@ -298,7 +304,8 @@ its calibration and a test with a real competition detector.
 ## Related work and next steps
 
 Much recent research on this problem uses diffusion models. In this project, though, a VAE with an
-explicit financial noise model scores higher than either diffusion model. Work to compare with:
+explicit financial noise model is level with the best diffusion model and reproduces the stylized facts
+better. Work to compare with:
 
 - **Diffusion-TS** (ICLR 2024) — interpretable transformer diffusion with a Fourier objective.
   *Implemented here*, with squared instead of absolute errors. — https://arxiv.org/abs/2403.01742
