@@ -280,37 +280,38 @@ synfin-evaluate \
 - Only the VAE knows which ticker it is generating: the ticker is an input to its encoder and decoder (`ticker_conditioning`), and its default sampler reuses that ticker's training windows. The other models draw from the pool, so their files differ between tickers only in scale.
 - With more than five tickers the name is shortened, e.g. `AAPL+9more-1a2b3c`.
 
-**When a shared model helps.** For the VAE, use one for tickers with short histories; with a full history, a model per ticker is as good or better. This compares a model per ticker with one model trained on 30 tickers (25 large US companies with data for all of 2015–2024, and 5 listed in 2019–2020). Means of 3 seeds, with the same split dates for both:
+**When a shared model helps.** For the VAE, use one for tickers with under about 300 training windows; with more history, a model per ticker is as good or better. This compares a model per ticker with one model trained on 30 tickers (25 large US companies with data for all of 2015–2024, and 5 listed in 2019–2020). Means of 3 seeds and, for realism and memorization, 8 samples of 2,000 windows per model; the split dates are the same for both:
 
 | | Training windows | Realism, own | Realism, shared | Held-out loss, own | Held-out loss, shared | Memorization, own | Memorization, shared |
 |---|---|---|---|---|---|---|---|
-| 8 full histories | 1,717 | **0.917** | 0.910 | **-0.004** | 0.031 | 4.0% | 8.0% |
-| 5 short histories | 221–622 | 0.865 | **0.918** | -0.073 | **-0.083** | 1.3% | 4.2% |
-| UBER | 622 | 0.939 | **0.945** | **-0.167** | -0.141 | 0.8% | 4.6% |
-| CRWD | 600 | 0.902 | **0.929** | **-0.054** | -0.023 | 1.3% | 3.7% |
-| SNOW | 281 | 0.848 | **0.911** | 0.010 | **-0.032** | 2.2% | 5.9% |
-| PLTR | 271 | 0.818 | **0.871** | -0.041 | **-0.098** | 0.0% | 0.2% |
-| ABNB | 221 | 0.816 | **0.932** | -0.113 | **-0.123** | 2.3% | 6.6% |
+| 8 full histories | 1,717 | **0.907** | 0.901 | **-0.004** | 0.031 | 4.1% | 8.1% |
+| 5 short histories | 221–622 | 0.872 | **0.910** | -0.073 | **-0.083** | 1.3% | 4.1% |
+| UBER | 622 | **0.932** | 0.924 | **-0.167** | -0.141 | 0.8% | 4.4% |
+| CRWD | 600 | **0.905** | 0.902 | **-0.054** | -0.023 | 1.2% | 3.9% |
+| SNOW | 281 | 0.832 | **0.912** | 0.010 | **-0.032** | 2.4% | 5.6% |
+| PLTR | 271 | 0.830 | **0.873** | -0.041 | **-0.098** | 0.0% | 0.2% |
+| ABNB | 221 | 0.859 | **0.936** | -0.113 | **-0.123** | 1.9% | 6.2% |
 
-- **Short histories:** the shared model had the higher realism in 14 of 15 runs. Most of the gain is in the discriminative score (0.65 → 0.93). Held-out loss (lower is better) improves for the three tickers with under 300 training windows, not for the two with about 600.
+- **Under 300 training windows** (SNOW, PLTR, ABNB): the shared model is more realistic in all 9 runs, 0.907 against 0.840 on average. The gain is in the discriminative score (0.50 → 0.92). Held-out loss (lower is better) improves too.
+- **About 600 windows** (UBER, CRWD): no gain. Realism is about the same and held-out loss is worse.
 - **Full histories** (AAPL, MSFT, JPM, NVDA, XOM, UNH, KO, BA): realism is about the same, but held-out loss is worse in all 24 runs.
-- **Memorization:** the shared model's samples are closer to real training windows. About 5% is expected without memorization, and the evaluation flags NVDA and BA on every seed. Check the privacy section of the report before sharing data from a large pool.
-- TSTR shows no clear difference. Scores for short histories are noisier, since they rest on few real windows.
+- **Memorization:** the shared model's samples are closer to real training windows. About 5% is expected without memorization, and the evaluation flags NVDA on every sample, BA on 23 of 24, and XOM and KO occasionally. Check the privacy section of the report before sharing data from a large pool.
+- TSTR shows no clear difference for full histories. For short ones the shared model scores slightly lower, but those scores rest on few real windows.
 
 **Less memorization with another sampler.** The default sampler (`posterior`) starts each sample from a stored training window. `synfin-generate --latent-sampler copula` or `prior` doesn't, which brings memorization down to about the level of separate models but costs realism. Same 30-ticker models, tickers and seeds as above:
 
 | | Own model | Shared, `posterior` (default) | Shared, `copula` | Shared, `prior` |
 |---|---|---|---|---|
-| Full histories: realism | **0.917** | 0.910 | 0.866 | 0.867 |
-| Full histories: memorization | 4.0% | 8.0% | 4.6% | 4.6% |
-| Short histories: realism | 0.865 | **0.918** | 0.876 | 0.895 |
-| Short histories: memorization | 1.3% | 4.2% | 1.6% | 1.4% |
+| Full histories: realism | **0.907** | 0.901 | 0.867 | 0.857 |
+| Full histories: memorization | 4.1% | 8.1% | 4.7% | 4.6% |
+| Short histories: realism | 0.872 | **0.910** | 0.884 | 0.897 |
+| Short histories: memorization | 1.3% | 4.1% | 1.5% | 1.5% |
 
-- Neither `copula` nor `prior` triggers a memorization flag, including for NVDA and BA.
-- They lose extreme moves and volatility clustering, mostly for full histories: trimmed kurtosis falls from 7.4 to 3.3 (`copula`) and 4.2 (`prior`), against 8.0 in real data, and the autocorrelation of absolute returns from 0.23 to 0.15 and 0.15, against 0.28. Avoid them for risk or stress testing.
-- To share data for tickers with under about 300 training windows, use the shared model with `prior`: for SNOW, PLTR and ABNB it is more realistic than their own models (0.898 against 0.827 on average), with a similar memorization rate. For UBER and CRWD, with about 600 windows, their own models are more realistic.
+- Neither `copula` nor `prior` triggers a memorization flag on any sample, including for NVDA and BA.
+- They lose extreme moves and volatility clustering, mostly for full histories: trimmed kurtosis falls from 7.3 to 3.3 (`copula`) and 4.2 (`prior`), against 8.0 in real data, and the autocorrelation of absolute returns from 0.23 to 0.15 and 0.15, against 0.28. Avoid them for risk or stress testing.
+- To share data for tickers with under about 300 training windows, use the shared model with `prior`: for SNOW, PLTR and ABNB it is more realistic than their own models (0.897 against 0.840 on average), with a similar memorization rate. For UBER and CRWD, with about 600 windows, their own models are more realistic (0.919 against 0.897).
 
-A pool of three did not help. With only AAPL, MSFT and JPM, average realism was 0.904 for a model per ticker, 0.872 for a shared model without the ticker input and 0.883 with it; the 30-ticker model reaches 0.903 on the same three. These scores use one sample per model, and more samples put the model per ticker at 0.882, so treat differences of 0.02–0.03 as noise. The other models have not been compared.
+A pool of three makes little difference, as long as the model gets the ticker as an input. With only AAPL, MSFT and JPM, average realism is 0.880 for a model per ticker, 0.866 for a shared model without the ticker input and 0.890 with it; the 30-ticker model scores 0.882 on the same three. The other models have not been compared.
 
 ### 3. Generate synthetic data
 

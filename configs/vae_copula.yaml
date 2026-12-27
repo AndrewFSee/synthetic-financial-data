@@ -63,8 +63,8 @@ model:
   regime_to_heads: true
   # When training on several tickers (--tickers), feed each window's ticker to the
   # encoder and decoder. No effect on a single ticker. On AAPL+MSFT+JPM (3 seeds) it
-  # raises the window discriminator score 0.82 -> 0.91 (own model per ticker: 0.92) and
-  # realism 0.872 -> 0.883 (own model: 0.904), but overfits sooner: held-out loss is
+  # raises the window discriminator score 0.82 -> 0.92 (own model per ticker: 0.90) and
+  # realism 0.866 -> 0.890 (own model: 0.880), but overfits sooner: held-out loss is
   # slightly worse. The noise parameters are still shared by all tickers. See README.
   ticker_conditioning: true
 

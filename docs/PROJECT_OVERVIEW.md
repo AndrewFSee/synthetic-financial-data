@@ -262,15 +262,17 @@ No model passes TSTR on AAPL: the average gap is 2 to 3 standard errors for all 
   that ticker's training windows. The other models don't know the ticker.
 - **Each window covers one ticker**, so the model doesn't learn how stocks move together.
 
-VAE, one model per ticker against one model trained on 30 tickers (mean of 3 seeds):
+VAE, one model per ticker against one model trained on 30 tickers (mean of 3 seeds, 8 samples
+per model):
 
 | | Realism, own model | Realism, shared model | Memorization, own | Memorization, shared |
 |---|---|---|---|---|
-| 5 short histories (221–622 training windows) | 0.865 | **0.918** | 1.3% | 4.2% |
-| 8 full histories (1,717 training windows) | **0.917** | 0.910 | 4.0% | 8.0% |
+| 3 tickers with 221–281 training windows | 0.840 | **0.907** | 1.4% | 4.0% |
+| 2 tickers with about 600 | **0.919** | 0.913 | 1.0% | 4.1% |
+| 8 full histories (1,717) | **0.907** | 0.901 | 4.1% | 8.1% |
 
-About 5% is expected without memorization. With full histories, the shared model also fits held-out
-data worse in every run.
+About 5% is expected without memorization. From about 600 windows up, the shared model
+is no more realistic and fits held-out data worse.
 
 ## Evaluation methodology (and why each metric matters for finance)
 
