@@ -196,17 +196,21 @@ Three differences from the DDPM:
    time, **seasonality** is a learned bank of Fourier (sin/cos) harmonics, and **residual** is a free
    linear projection.
 
-3. **Time + frequency objective**: `L = MSE(x̂_0, x_0) + λ · MSE(rFFT(x̂_0), rFFT(x_0))`, with λ set by
-   `fourier_loss_weight` in [configs/diffusion_ts.yaml](../configs/diffusion_ts.yaml).
-   **Known limitation:** by Parseval's theorem, a squared error on the spectrum is almost the same as a
-   squared error over time, so this term adds little beyond the first one. The paper's own code uses an
-   L1 loss and timestep weights instead.
+3. **Timestep-weighted time + frequency objective**:
+   `L = w_t · [MSE(x̂_0, x_0) + λ · MSE(FFT(x̂_0), FFT(x_0))]`, the paper's Eqs. 9–10 with the scaling of
+   the authors' code, set in [configs/diffusion_ts.yaml](../configs/diffusion_ts.yaml). By Parseval's
+   theorem the squared error on the spectrum is proportional to the squared error over time, so the
+   weighting `w_t` is what makes the difference.
+   **L1 is worse here:** the authors' code uses absolute errors (`loss_type: "l1"`). That teaches the
+   network the median of `x_0`, while the sampler needs its mean, and returns come out with about a
+   third too little spread.
 
 Sampling reuses the schedule constants but is derived for an **x0-parameterized** model: the DDPM step
 uses the closed-form posterior mean of `q(x_{t-1} | x_t, x̂_0)`, and DDIM recovers the implied noise
 from `x̂_0` before re-noising ([sampler.py](../src/synfin/models/diffusion_ts/sampler.py)).
 
-It has the best stylized facts after the VAE, but fails TSTR and is slow to train.
+Trained in full (500 epochs), it comes close to the VAE: average realism on AAPL, MSFT and JPM is
+0.88–0.89, against 0.904. It is slow to train.
 
 ## Model 4 — TimeGAN (Yoon et al., NeurIPS 2019)
 
@@ -234,6 +238,9 @@ AAPL daily, 2015–2024. These are short CPU runs, so treat them as indicative; 
 | Stylized-facts score | **0.875** | 0.611 | 0.751 | 0.196 |
 | Discriminative score (1 = indistinguishable) | 0.883 | **1.000** | 0.719 | 0.000 |
 | TSTR gap in standard errors (0 is best) | **3.1** | 5.1 | 4.3 | 4.8 |
+
+The Diffusion-TS column is a short run with an earlier loss. Trained in full, it scores much higher (see
+Model 3).
 
 No model passes TSTR on AAPL: even the VAE's gap is about 3 standard errors.
 
@@ -294,7 +301,7 @@ Much recent research on this problem uses diffusion models. In this project, tho
 explicit financial noise model scores higher than either diffusion model. Work to compare with:
 
 - **Diffusion-TS** (ICLR 2024) — interpretable transformer diffusion with a Fourier objective.
-  *Implemented here*, with the loss caveat above. — https://arxiv.org/abs/2403.01742
+  *Implemented here*, with squared instead of absolute errors. — https://arxiv.org/abs/2403.01742
 - **Wavelet-image DDPMs** (Takahashi & Mizuno, 2024) — turn price, volume and spread series into images
   with a wavelet transform, aiming at fat tails, clustering and seasonality. — https://arxiv.org/abs/2410.18897
 - **CoFinDiff** (IJCAI 2025) — *controllable* diffusion: condition generation on a target trend or
@@ -309,7 +316,6 @@ explicit financial noise model scores higher than either diffusion model. Work t
 **Next steps for this repo:**
 - **Controllable generation** (CoFinDiff-style). The VAE already conditions on volatility and ticker,
   but the volatility comes from training windows and can't be chosen by the user.
-- **The Diffusion-TS loss**: match the paper's code, then retrain and re-evaluate.
 - **Joint generation of several tickers**, so that synthetic stocks move together.
 
 ## How to run

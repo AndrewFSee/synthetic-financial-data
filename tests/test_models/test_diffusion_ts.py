@@ -1,5 +1,7 @@
 """Tests for the Diffusion-TS model."""
 
+import math
+
 import pytest
 import torch
 
@@ -69,6 +71,49 @@ def test_diffusion_ts_loss_backward(small_diffusion_ts):
     loss.backward()
     grads = [p.grad for p in small_diffusion_ts.parameters() if p.requires_grad]
     assert any(g is not None and torch.isfinite(g).all() for g in grads)
+
+
+@pytest.mark.parametrize("loss_type", ["l1", "l2"])
+def test_loss_matches_authors_formula(loss_type):
+    """Same value as the paper's published code: weighted error over time and over the FFT."""
+    model = DiffusionTS(
+        in_channels=2, seq_length=10, num_timesteps=50, d_model=8, n_heads=2, loss_type=loss_type
+    ).eval()
+    x0 = torch.randn(6, 10, 2)
+    torch.manual_seed(1)
+    loss = model.training_loss(x0)
+
+    torch.manual_seed(1)
+    t = torch.randint(0, 50, (6,))
+    pred = model.predict_x0(model.q_sample(x0, t, torch.randn_like(x0)), t)
+    error = torch.nn.functional.l1_loss if loss_type == "l1" else torch.nn.functional.mse_loss
+    fp, ft = (torch.fft.fft(v.transpose(1, 2), norm="forward") for v in (pred, x0))
+    freq = error(fp.real, ft.real, reduction="none") + error(fp.imag, ft.imag, reduction="none")
+    loss_t = error(pred, x0, reduction="none") + math.sqrt(10) / 5 * freq.transpose(1, 2)
+    abar = model.alphas_cumprod
+    weight = torch.sqrt(model.alphas) * torch.sqrt(1 - abar) / model.betas / 100
+    expected = (loss_t.mean(dim=(1, 2)) * weight[t]).mean()
+    assert loss.item() == pytest.approx(expected.item(), rel=1e-5)
+
+
+def test_loss_options():
+    """Plain L1 or L2 when the weighting and the Fourier term are off; bad names are refused."""
+    kwargs = dict(in_channels=2, seq_length=10, d_model=8, n_heads=2)
+    pred, x0 = torch.randn(3, 10, 2), torch.randn(3, 10, 2)
+    for loss_type, power in (("l1", 1), ("l2", 2)):
+        model = DiffusionTS(
+            loss_type=loss_type, fourier_loss_weight=0, timestep_weighting=False, **kwargs
+        )
+        expected = ((pred - x0).abs() ** power).mean(dim=(1, 2))
+        assert torch.allclose(model._reconstruction_loss(pred, x0), expected)
+        assert torch.equal(model.loss_weight, torch.ones(1000))
+    with pytest.raises(ValueError, match="loss_type"):
+        DiffusionTS(loss_type="huber", **kwargs)
+
+
+def test_loss_weight_is_not_saved(small_diffusion_ts):
+    """Checkpoints from before the timestep weighting existed must still load."""
+    assert "loss_weight" not in small_diffusion_ts.state_dict()
 
 
 def test_diffusion_ts_ddim_sample(small_diffusion_ts):

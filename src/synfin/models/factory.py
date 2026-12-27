@@ -80,7 +80,9 @@ def model_kwargs_from_config(
             "time_embed_dim": c.get("time_embed_dim", 128),
             "trend_degree": c.get("trend_degree", 3),
             "num_harmonics": c.get("num_harmonics", 6),
-            "fourier_loss_weight": c.get("fourier_loss_weight", 0.1),
+            "fourier_loss_weight": c.get("fourier_loss_weight"),
+            "loss_type": c.get("loss_type", "l2"),
+            "timestep_weighting": c.get("timestep_weighting", True),
         }
     if model_name == "vae_copula":
         copula = c.get("copula", {})

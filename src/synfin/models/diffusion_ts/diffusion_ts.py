@@ -9,11 +9,14 @@ A SOTA-tier upgrade over the vanilla DDPM in
    :mod:`synfin.models.diffusion_ts.decomposition`). Predicting x0 is what makes
    the Fourier loss below well-defined.
 
-2. **Fourier (frequency-domain) loss.** The training objective adds a term that
-   matches the real FFT of the reconstruction against the real FFT of the
-   ground-truth signal. This directly targets the spectral structure behind
-   financial *stylized facts* — volatility clustering and the slow decay of
-   autocorrelations — which a pure time-domain MSE tends to under-fit.
+2. **Timestep-weighted time and Fourier loss.** The squared error over time plus
+   the squared error of the FFT along the time axis, weighted by diffusion
+   timestep (paper Eqs. 9-10, scaled as in the authors' code). By Parseval's
+   theorem the squared Fourier term is proportional to the time term, so only
+   the timestep weighting changes training. The authors' code uses
+   absolute errors instead (``loss_type="l1"``). That learns the median of x0
+   while the sampler needs its mean, and on returns the samples came out with
+   about a third too little spread.
 
 Reference: Yuan & Qiao, "Diffusion-TS: Interpretable Diffusion for General Time
 Series Generation", ICLR 2024 (https://arxiv.org/abs/2403.01742).
@@ -26,6 +29,7 @@ into the existing :class:`~synfin.training.trainer.Trainer` and CLI scripts.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Optional
 
 import torch
@@ -60,7 +64,11 @@ class DiffusionTS(nn.Module):
         time_embed_dim: Sinusoidal timestep-embedding dimension.
         trend_degree: Polynomial degree for the trend head.
         num_harmonics: Number of Fourier harmonics for the seasonality head.
-        fourier_loss_weight: Weight lambda on the frequency-domain loss term.
+        fourier_loss_weight: Weight on the frequency-domain loss term. None uses the
+            authors' ``sqrt(seq_length) / 5``; 0 turns the term off.
+        loss_type: "l2" (the paper's equations) or "l1" (the authors' code).
+        timestep_weighting: Weight each sample's loss by its timestep (paper Eq. 9, as
+            scaled in the authors' code).
     """
 
     def __init__(
@@ -79,13 +87,20 @@ class DiffusionTS(nn.Module):
         time_embed_dim: int = 128,
         trend_degree: int = 3,
         num_harmonics: int = 6,
-        fourier_loss_weight: float = 0.1,
+        fourier_loss_weight: Optional[float] = None,
+        loss_type: str = "l2",
+        timestep_weighting: bool = True,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
         self.seq_length = seq_length
         self.num_timesteps = num_timesteps
+        if fourier_loss_weight is None:
+            fourier_loss_weight = math.sqrt(seq_length) / 5
         self.fourier_loss_weight = fourier_loss_weight
+        if loss_type not in ("l1", "l2"):
+            raise ValueError(f"Unknown loss_type {loss_type!r}; use 'l1' or 'l2'.")
+        self.loss_type = loss_type
 
         if noise_schedule == "linear":
             betas = linear_beta_schedule(num_timesteps, beta_start, beta_end)
@@ -96,6 +111,11 @@ class DiffusionTS(nn.Module):
 
         for k, v in compute_schedule_constants(betas).items():
             self.register_buffer(k, v)
+        weight = torch.ones(num_timesteps)
+        if timestep_weighting:
+            weight = self.alphas.sqrt() * self.sqrt_one_minus_alphas_cumprod / self.betas / 100
+        # Not persistent, so checkpoints saved before this buffer existed still load.
+        self.register_buffer("loss_weight", weight, persistent=False)
 
         self.denoiser = TransformerDenoiser(
             in_channels=in_channels,
@@ -139,21 +159,27 @@ class DiffusionTS(nn.Module):
     # Training loss
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _fourier_loss(x0_pred: Tensor, x0: Tensor) -> Tensor:
-        """MSE between the real-FFT spectra of prediction and target.
+    def _error(self, pred: Tensor, target: Tensor) -> Tensor:
+        """Elementwise absolute (L1) or squared (L2) error."""
+        diff = pred - target
+        return diff.abs() if self.loss_type == "l1" else diff**2
 
-        Operates along the time axis and compares both real and imaginary
-        parts, so it penalizes amplitude *and* phase mismatch across
-        frequencies.
+    def _reconstruction_loss(self, x0_pred: Tensor, x0: Tensor) -> Tensor:
+        """Time-domain plus weighted Fourier-domain error per sample, shape (batch,).
+
+        The FFT runs along the time axis and is divided by the sequence length. Its real
+        and imaginary parts are compared, so both amplitude and phase count.
         """
-        # rfft over the sequence (time) axis -> (batch, freq, features), complex.
-        fx = torch.fft.rfft(x0_pred, dim=1)
-        fy = torch.fft.rfft(x0, dim=1)
-        return nn.functional.mse_loss(torch.view_as_real(fx), torch.view_as_real(fy))
+        loss = self._error(x0_pred, x0)
+        if self.fourier_loss_weight:
+            fp = torch.fft.fft(x0_pred, dim=1, norm="forward")
+            ft = torch.fft.fft(x0, dim=1, norm="forward")
+            freq = self._error(fp.real, ft.real) + self._error(fp.imag, ft.imag)
+            loss = loss + self.fourier_loss_weight * freq
+        return loss.mean(dim=(1, 2))
 
     def training_loss(self, x0: Tensor) -> Tensor:
-        """Combined time-domain + Fourier-domain reconstruction loss.
+        """Timestep-weighted time- and Fourier-domain reconstruction loss.
 
         Args:
             x0: Clean sequences, shape (batch, seq_len, features).
@@ -161,17 +187,9 @@ class DiffusionTS(nn.Module):
         Returns:
             Scalar loss.
         """
-        batch_size = x0.shape[0]
-        device = x0.device
-
-        t = torch.randint(0, self.num_timesteps, (batch_size,), device=device)
-        noise = torch.randn_like(x0)
-        xt = self.q_sample(x0, t, noise)
-        x0_pred = self.predict_x0(xt, t)
-
-        time_loss = nn.functional.mse_loss(x0_pred, x0)
-        freq_loss = self._fourier_loss(x0_pred, x0)
-        return time_loss + self.fourier_loss_weight * freq_loss
+        t = torch.randint(0, self.num_timesteps, (x0.shape[0],), device=x0.device)
+        x0_pred = self.predict_x0(self.q_sample(x0, t), t)
+        return (self.loss_weight[t] * self._reconstruction_loss(x0_pred, x0)).mean()
 
     def forward(self, x0: Tensor) -> Tensor:
         """Compute training loss (alias for ``training_loss``)."""
