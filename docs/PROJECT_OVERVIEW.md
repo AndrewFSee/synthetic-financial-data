@@ -170,6 +170,11 @@ fitted to convergence with the network frozen.
 
 The copula was the model's original sampler, hence the name.
 
+**Choosing the volatility.** `synfin-generate --volatility 40` makes every window's realized volatility
+40% a year (within 5%), and `--volatility 20 60` spreads the windows over that range. The decoder gets
+the chosen volatility in place of a training window's, with a latent from training windows of similar
+volatility, and windows are redrawn until they match. It doesn't work with the `copula` sampler.
+
 ## Model 2 — Diffusion / DDPM (Ho et al., NeurIPS 2020)
 
 The forward process adds Gaussian noise on a schedule: `x_t = √ᾱ_t·x_0 + √(1−ᾱ_t)·ε`. By default the
@@ -323,8 +328,8 @@ better. Work to compare with:
   https://onlinelibrary.wiley.com/doi/abs/10.1111/mafi.12423
 
 **Next steps for this repo:**
-- **Controllable generation** (CoFinDiff-style). The VAE already conditions on volatility and ticker,
-  but the volatility comes from training windows and can't be chosen by the user.
+- **More controllable generation** (CoFinDiff-style). The VAE's volatility and ticker can be chosen;
+  the trend can't yet, and neither can anything in the diffusion models.
 - **Joint generation of several tickers**, so that synthetic stocks move together.
 
 ## How to run

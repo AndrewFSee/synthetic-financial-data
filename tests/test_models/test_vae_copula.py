@@ -806,3 +806,48 @@ def test_noise_calibration_in_chunks_matches_full_batch():
         torch.testing.assert_close(
             torch.as_tensor(chunked), torch.as_tensor(full), atol=1e-4, rtol=1e-4
         )
+
+
+def _volatility_vae(**kwargs):
+    """Untrained VAE with 200 stored windows whose volatility runs from about 0.5 to 2."""
+    torch.manual_seed(0)
+    vae = VAECopula(input_dim=2, hidden_dim=8, latent_dim=3, seq_length=20, num_layers=1, **kwargs)
+    data = torch.linspace(0.5, 2.0, 200)[:, None, None] * torch.randn(200, 20, 2)
+    vae.fit_latent_sampler(torch.utils.data.DataLoader(data, batch_size=50))
+    return vae
+
+
+@pytest.mark.parametrize("sampler", ["posterior", "prior"])
+def test_generate_at_volatility_hits_each_target(sampler):
+    vae = _volatility_vae(regime_driver=0)
+    target = torch.linspace(0.8, 1.3, 60)
+    x = vae.generate_at_volatility(target, sampler=sampler)
+    assert x.shape == (60, 20, 2)
+    achieved = x[:, :, 0].std(dim=1, unbiased=False)
+    assert (achieved / target - 1).abs().max() < 0.051
+
+
+def test_generate_at_volatility_reuses_windows_of_similar_volatility():
+    """Latents come from the nearest training windows, and only from the chosen group."""
+    vae = _volatility_vae(regime_driver=0)
+    vae.posterior_group = torch.arange(200) % 2
+    vae.posterior_log_var = torch.full_like(vae.posterior_log_var, -50.0)  # z = mu exactly
+    vae.posterior_mu = torch.arange(200.0)[:, None].expand(-1, 3).clone()
+    seen, condition = [], vae._condition
+    vae._condition = lambda z, r, g: seen.append(z[:, 0].round()) or condition(z, r, g)
+    vae.generate_at_volatility(torch.full((50,), 1.0), group=1)
+    used = torch.cat(seen).long().unique()
+    assert (used % 2 == 1).all() and len(used) == vae.MIN_NEAR
+    order = torch.argsort((vae.posterior_regime[1::2]).abs())
+    nearest = (order[: 2 * vae.MIN_NEAR] * 2 + 1).tolist()
+    assert set(used.tolist()) <= set(nearest)
+
+
+def test_generate_at_volatility_errors():
+    vae = _volatility_vae(regime_driver=0)
+    with pytest.raises(ValueError, match="can't produce"):
+        vae.generate_at_volatility(torch.full((5,), 1e4))
+    with pytest.raises(ValueError, match="copula"):
+        vae.generate_at_volatility(torch.ones(5), sampler="copula")
+    with pytest.raises(ValueError, match="regime_conditioning"):
+        _volatility_vae().generate_at_volatility(torch.ones(5))

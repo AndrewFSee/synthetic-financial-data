@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -100,6 +101,9 @@ class VAECopula(nn.Module):
             to the decoder's RNN and output heads. The noise parameters (AR, tails,
             GARCH, cross-feature mixing) are still shared by all groups.
     """
+
+    # Training windows whose latents generate_at_volatility() reuses for one target.
+    NEAR_FRACTION, MIN_NEAR = 0.05, 20
 
     def __init__(
         self,
@@ -570,6 +574,144 @@ class VAECopula(nn.Module):
         copula._fitted = True
         return copula
 
+    def _resolve_sampler(self, sampler: str, use_copula: bool = True) -> str:
+        """Turn "auto" into a concrete latent sampler and check that it has been fitted."""
+        if sampler not in ("auto", "posterior", "copula", "prior"):
+            raise ValueError(f"Unknown sampler {sampler!r}.")
+        if not use_copula:
+            sampler = "prior"
+        has_posterior = len(self.posterior_mu) > 0
+        if sampler == "auto":
+            if has_posterior:
+                sampler = "posterior"
+            elif bool(self.copula_fitted):
+                sampler = "copula"
+            else:
+                logger.warning("Latent sampler not fitted; sampling the N(0, I) prior.")
+                sampler = "prior"
+        if sampler == "posterior" and not has_posterior:
+            raise RuntimeError("No stored posteriors; call fit_latent_sampler() first.")
+        if sampler == "copula" and not bool(self.copula_fitted):
+            raise RuntimeError("Copula not fitted; call fit_latent_sampler() first.")
+        return sampler
+
+    def _check_group(self, group: Optional[int]) -> None:
+        if self.num_groups and len(self.posterior_group) == 0 and group is None:
+            raise RuntimeError("No stored groups; pass `group` or call fit_latent_sampler().")
+        if self.num_groups and group is not None and not 0 <= group < self.num_groups:
+            raise ValueError(f"Unknown group {group}; the model has {self.num_groups}.")
+
+    def _stored_windows(self, group: Optional[int]) -> Tensor:
+        """Indices of the stored training windows, of one group (ticker) if given."""
+        if group is None:
+            return torch.arange(len(self.posterior_mu))
+        members = torch.nonzero(self.posterior_group.cpu() == group).squeeze(1)
+        if len(members) == 0:
+            raise ValueError(f"No stored training windows for group {group}.")
+        return members
+
+    def training_volatility(self, group: Optional[int] = None) -> Tensor:
+        """Return volatility of each stored training window (scaled units), shape (n,)."""
+        if self.regime_driver is None:
+            raise ValueError("This model has no volatility input; train with regime_conditioning.")
+        if len(self.posterior_regime) == 0:
+            raise RuntimeError("No stored regimes; call fit_latent_sampler() first.")
+        return torch.exp(self.posterior_regime.cpu()[self._stored_windows(group)])
+
+    @torch.no_grad()
+    def generate_at_volatility(
+        self,
+        volatility: Tensor,
+        device: torch.device = torch.device("cpu"),
+        temperature: float = 1.0,
+        sampler: str = "auto",
+        group: Optional[int] = None,
+        tolerance: float = 0.05,
+    ) -> Tensor:
+        """Generate one window per entry of ``volatility``, each with that realized volatility.
+
+        The decoder takes the window's volatility as an input, but what comes out only
+        roughly follows it: single windows scatter by 25-30%, and at the 98th percentile of
+        the training volatility they are 12-14% too calm in the median. So this draws until
+        every window is within ``tolerance`` of its target. Windows are never rescaled.
+        Raising the input to make up for the shortfall would need fewer draws, but spreads
+        the volatility too evenly over the days (kurtosis 0.6 instead of 0.9 around the 90th
+        percentile; real windows 2.3).
+
+        The posterior sampler takes z from the training windows closest in volatility
+        (the nearest 5%, at least 20), since z also carries part of the regime.
+
+        Args:
+            volatility: Target per window: the standard deviation of the return feature
+                over the window, in scaled units, shape (n,).
+            device: Compute device.
+            temperature: Scales the latent spread, as in :meth:`generate`.
+            sampler: "auto", "posterior" or "prior". The copula models z and the regime
+                jointly, so it can't take a chosen regime.
+            group: Ticker, as in :meth:`generate`.
+            tolerance: Largest relative error of a window's volatility.
+
+        Returns:
+            Synthetic sequences, shape (n, seq_length, input_dim).
+
+        Raises:
+            ValueError: If the model can't produce the requested volatility.
+        """
+        self.eval()
+        stored = torch.log(self.training_volatility(group))
+        self._check_group(group)
+        sampler = self._resolve_sampler(sampler)
+        if sampler == "copula":
+            raise ValueError("The copula sampler can't take a volatility; use posterior or prior.")
+        order = torch.argsort(stored)
+        members, stored = self._stored_windows(group)[order], stored[order]
+        n_near = min(len(stored), max(self.MIN_NEAR, int(self.NEAR_FRACTION * len(stored))))
+
+        def draw(target: Tensor) -> Tuple[Tensor, Tensor]:
+            """One window per target (log volatility), and its log(achieved / requested)."""
+            first = torch.searchsorted(stored, target) - n_near // 2
+            first = first.clamp(0, len(stored) - n_near)
+            idx = members[first + torch.randint(0, n_near, target.shape)]
+            if sampler == "posterior":
+                mu = self.posterior_mu[idx].to(device)
+                std = torch.exp(0.5 * self.posterior_log_var[idx]).to(device)
+                z = mu + temperature * std * torch.randn_like(mu)
+            else:
+                z = torch.randn(len(target), self.latent_dim, device=device) * temperature
+            groups = None
+            if self.num_groups:
+                groups = self.posterior_group[idx].to(device)
+            y = self.decoder.sample(self._condition(z, target.to(device), groups))
+            return y, self.window_regime(y).cpu() - target
+
+        target = torch.log(torch.as_tensor(volatility, dtype=torch.float32).cpu())
+        limit = math.log1p(tolerance)
+
+        # Keep drawing for the windows that are still off target.
+        out = torch.empty(
+            len(target),
+            self.decoder.seq_length,
+            self.decoder.output_proj.out_features,
+            device=device,
+        )
+        todo = torch.arange(len(target))
+        for i in range(50):
+            tries = min(max(4096 // len(todo), 8), 256)  # more for the last few windows
+            y, error = draw(target[todo].repeat_interleave(tries))
+            ok = (error.abs() <= limit).view(-1, tries)
+            hit = ok.any(dim=1)
+            chosen = torch.arange(len(todo)) * tries + ok.int().argmax(dim=1)
+            out[todo[hit]] = y[chosen[hit].to(device)]
+            todo = todo[~hit]
+            if len(todo) == 0:
+                return self.from_model_space(out)
+            if i == 9 and len(todo) == len(target):
+                break  # not one success: out of reach
+        raise ValueError(
+            f"The model can't produce the requested volatility for {len(todo)} of {len(target)} "
+            "windows; choose one closer to the training range."
+        )
+
     @torch.no_grad()
     def generate(
         self,
@@ -612,33 +754,11 @@ class VAECopula(nn.Module):
             Synthetic sequences, shape (num_samples, seq_length, input_dim).
         """
         self.eval()
-        if sampler not in ("auto", "posterior", "copula", "prior"):
-            raise ValueError(f"Unknown sampler {sampler!r}.")
-        if not use_copula:
-            sampler = "prior"
-        has_posterior = len(self.posterior_mu) > 0
-        if sampler == "auto":
-            if has_posterior:
-                sampler = "posterior"
-            elif bool(self.copula_fitted):
-                sampler = "copula"
-            else:
-                logger.warning("Latent sampler not fitted; sampling the N(0, I) prior.")
-                sampler = "prior"
-        if sampler == "posterior" and not has_posterior:
-            raise RuntimeError("No stored posteriors; call fit_latent_sampler() first.")
-        if sampler == "copula" and not bool(self.copula_fitted):
-            raise RuntimeError("Copula not fitted; call fit_latent_sampler() first.")
-
-        if self.num_groups and len(self.posterior_group) == 0 and group is None:
-            raise RuntimeError("No stored groups; pass `group` or call fit_latent_sampler().")
-        if self.num_groups and group is not None and not 0 <= group < self.num_groups:
-            raise ValueError(f"Unknown group {group}; the model has {self.num_groups}.")
+        sampler = self._resolve_sampler(sampler, use_copula)
+        self._check_group(group)
         members = None
         if group is not None and sampler != "copula":
-            members = torch.nonzero(self.posterior_group.cpu() == group).squeeze(1)
-            if len(members) == 0:
-                raise ValueError(f"No stored training windows for group {group}.")
+            members = self._stored_windows(group)
 
         def pick(n_stored: int) -> Tensor:
             """Random indices of stored windows, from ``group`` only if given."""
