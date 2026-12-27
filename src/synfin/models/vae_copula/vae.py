@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Optional, Sequence, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -793,13 +793,10 @@ class VAECopula(nn.Module):
             raise ValueError("The copula sampler can't take a volatility; use posterior or prior.")
         order = torch.argsort(stored)
         members, stored = self._stored_windows(group)[order], stored[order]
-        n_near = min(len(stored), max(self.MIN_NEAR, int(self.NEAR_FRACTION * len(stored))))
 
         def draw(target: Tensor) -> Tuple[Tensor, Tensor]:
             """One window per target (log volatility), and its log(achieved / requested)."""
-            first = torch.searchsorted(stored, target) - n_near // 2
-            first = first.clamp(0, len(stored) - n_near)
-            idx = members[first + torch.randint(0, n_near, target.shape)]
+            idx = members[self._pick_near(stored, target)]
             if sampler == "posterior":
                 mu = self.posterior_mu[idx].to(device)
                 std = torch.exp(0.5 * self.posterior_log_var[idx]).to(device)
@@ -813,32 +810,75 @@ class VAECopula(nn.Module):
             return y, self.window_regime(y).cpu() - target
 
         target = torch.log(torch.as_tensor(volatility, dtype=torch.float32).cpu())
-        limit = math.log1p(tolerance)
+        return self.from_model_space(self._draw_until(draw, target, tolerance))
 
-        # Keep drawing for the windows that are still off target.
-        out = torch.empty(
-            len(target),
-            self.decoder.seq_length,
-            self.decoder.output_proj.out_features,
-            device=device,
-        )
-        todo = torch.arange(len(target))
+    def _pick_near(self, stored: Tensor, target: Tensor) -> Tensor:
+        """For each target, a random index among the closest values of the sorted ``stored``."""
+        n_near = min(len(stored), max(self.MIN_NEAR, int(self.NEAR_FRACTION * len(stored))))
+        first = torch.searchsorted(stored, target) - n_near // 2
+        first = first.clamp(0, len(stored) - n_near)
+        return first + torch.randint(0, n_near, target.shape)
+
+    @staticmethod
+    def _draw_until(
+        draw: Callable[[Tensor], Tuple[Tensor, Tensor]],
+        target: Tensor,
+        tolerance: float,
+        batch: int = 4096,
+    ) -> Tensor:
+        """Redraw samples until each is close to its target.
+
+        Args:
+            draw: Maps log targets, shape (m,), to samples, shape (m, ...), and their log
+                errors, shape (m,).
+            target: Log target per sample, shape (n,).
+            tolerance: Largest relative error to accept.
+            batch: Draws per round once fewer than ``batch / 8`` samples are missing.
+
+        Returns:
+            Samples, shape (n, ...).
+        """
+        limit = math.log1p(tolerance)
+        out, todo = None, torch.arange(len(target))
         for i in range(50):
-            tries = min(max(4096 // len(todo), 8), 256)  # more for the last few windows
+            tries = min(max(batch // len(todo), 8), 256)  # more for the last few samples
             y, error = draw(target[todo].repeat_interleave(tries))
+            if out is None:
+                out = y.new_empty(len(target), *y.shape[1:])
             ok = (error.abs() <= limit).view(-1, tries)
             hit = ok.any(dim=1)
             chosen = torch.arange(len(todo)) * tries + ok.int().argmax(dim=1)
-            out[todo[hit]] = y[chosen[hit].to(device)]
+            out[todo[hit]] = y[chosen[hit].to(y.device)]
             todo = todo[~hit]
             if len(todo) == 0:
-                return self.from_model_space(out)
+                return out
             if i == 9 and len(todo) == len(target):
                 break  # not one success: out of reach
         raise ValueError(
             f"The model can't produce the requested volatility for {len(todo)} of {len(target)} "
             "windows; choose one closer to the training range."
         )
+
+    def _shared_rows(self, groups: Sequence[int]) -> Tuple[Tensor, Tensor]:
+        """Dates that all ``groups`` have, and their stored windows (len(groups), dates)."""
+        if self.joint_index.numel() == 0:
+            raise ValueError("The model has no joint sampler; retrain it on several tickers.")
+        rows = self.joint_index.cpu()[list(groups)]
+        shared = torch.nonzero((rows >= 0).all(dim=0)).squeeze(1)
+        if len(shared) == 0:
+            raise ValueError("These tickers have no training period in common.")
+        return shared, rows[:, shared]
+
+    def joint_training_volatility(self, groups: Sequence[int], scales: Tensor) -> Tensor:
+        """Average volatility of ``groups`` in each training period they share, shape (dates,).
+
+        Args:
+            groups: Group indices.
+            scales: Volatility of each group in the caller's units per scaled unit.
+        """
+        _, rows = self._shared_rows(groups)
+        volatility = torch.exp(self.posterior_regime.cpu()[rows])
+        return (torch.as_tensor(scales, dtype=torch.float32)[:, None] * volatility).mean(dim=0)
 
     @torch.no_grad()
     def generate_joint(
@@ -848,6 +888,9 @@ class VAECopula(nn.Module):
         device: torch.device = torch.device("cpu"),
         temperature: float = 1.0,
         sampler: str = "auto",
+        volatility: Optional[Tensor] = None,
+        scales: Optional[Tensor] = None,
+        tolerance: float = 0.05,
     ) -> Tensor:
         """Generate windows of several groups (tickers) that cover the same days.
 
@@ -856,6 +899,11 @@ class VAECopula(nn.Module):
         :meth:`fit_joint_sampler`). Each group's own windows follow the same distribution as
         with :meth:`generate`, except that only the shared periods are used.
 
+        With ``volatility``, the average volatility of the groups is chosen instead. Each
+        sample then uses a training period of similar average volatility, with all regimes
+        shifted by the same factor to match it exactly, and is redrawn until its realized
+        average is within ``tolerance``. Calm and volatile tickers keep their differences.
+
         Args:
             num_samples: Number of joint samples.
             groups: Group indices, in the order of the output.
@@ -863,37 +911,68 @@ class VAECopula(nn.Module):
             temperature: Scales the latent spread, as in :meth:`generate`.
             sampler: "auto", "posterior" or "prior" (z from N(0, I); the regimes and the
                 shocks still move together). The copula has no dates, so it can't be used.
+            volatility: Target per sample for the average over ``groups`` of ``scales`` times
+                the standard deviation of the (scaled) returns, shape (num_samples,).
+            scales: Volatility of each group in the units of ``volatility`` per scaled unit
+                (default: 1), shape (len(groups),).
+            tolerance: Largest relative error of a sample's average volatility.
 
         Returns:
             Windows, shape (len(groups), num_samples, seq_length, input_dim).
+
+        Raises:
+            ValueError: If the tickers share no training period, or the model can't produce
+                the requested volatility.
         """
         self.eval()
         sampler = self._resolve_sampler(sampler)
         if sampler == "copula":
             raise ValueError("The copula sampler can't generate jointly; use posterior or prior.")
-        if self.joint_index.numel() == 0:
-            raise ValueError("The model has no joint sampler; retrain it on several tickers.")
-        rows = self.joint_index.cpu()[list(groups)]
-        shared = torch.nonzero((rows >= 0).all(dim=0)).squeeze(1)
-        if len(shared) == 0:
-            raise ValueError("These tickers have no training period in common.")
-        pick = shared[torch.randint(0, len(shared), (num_samples,))]
-        shocks = self._joint_shocks(groups, self.joint_state[pick].to(device))
+        shared, rows = self._shared_rows(groups)
 
-        out = []
-        for k, group in enumerate(groups):
-            row = rows[k, pick]
-            mu = self.posterior_mu[row].to(device)
-            if sampler == "posterior":
-                std = torch.exp(0.5 * self.posterior_log_var[row]).to(device)
-                z = mu + temperature * std * torch.randn_like(mu)
-            else:
-                z = temperature * torch.randn_like(mu)
-            regime = self.posterior_regime[row].to(device)
-            hot = torch.full((num_samples,), group, device=device) if self.num_groups else None
-            y = self.decoder.sample(self._condition(z, regime, hot), eps=shocks[k])
-            out.append(self.from_model_space(y))
-        return torch.stack(out)
+        def windows(pick: Tensor, shift: Optional[Tensor] = None) -> Tensor:
+            """Model-space windows from the shared periods ``pick``, regimes moved by ``shift``."""
+            shocks = self._joint_shocks(groups, self.joint_state[shared[pick]].to(device))
+            out = []
+            for k, group in enumerate(groups):
+                row = rows[k, pick]
+                mu = self.posterior_mu[row].to(device)
+                if sampler == "posterior":
+                    std = torch.exp(0.5 * self.posterior_log_var[row]).to(device)
+                    z = mu + temperature * std * torch.randn_like(mu)
+                else:
+                    z = temperature * torch.randn_like(mu)
+                regime = self.posterior_regime[row].to(device)
+                if shift is not None:
+                    regime = regime + shift.to(device)
+                hot = torch.full((len(pick),), group, device=device) if self.num_groups else None
+                out.append(self.decoder.sample(self._condition(z, regime, hot), eps=shocks[k]))
+            return torch.stack(out)
+
+        if volatility is None:
+            y = windows(torch.randint(0, len(shared), (num_samples,)))
+            return self.from_model_space(y)
+
+        if len(volatility) != num_samples:
+            raise ValueError(f"{len(volatility)} volatilities for {num_samples} samples.")
+        scales = torch.ones(len(groups)) if scales is None else torch.as_tensor(scales)
+        scales = scales.to(torch.float32)
+        stored = torch.log(self.joint_training_volatility(groups, scales))
+        order = torch.argsort(stored)
+
+        def draw(target: Tensor) -> Tuple[Tensor, Tensor]:
+            """One joint sample per target (log volatility), and log(achieved / requested)."""
+            pick = order[self._pick_near(stored[order], target)]
+            y = windows(pick, target - stored[pick])
+            achieved = torch.exp(self.window_regime(y.flatten(0, 1))).view(len(groups), -1)
+            average = (scales[:, None] * achieved.cpu()).mean(dim=0)
+            return y.transpose(0, 1), torch.log(average) - target
+
+        target = torch.log(torch.as_tensor(volatility, dtype=torch.float32).cpu())
+        # A draw decodes a window per group, so make fewer of them for the last samples.
+        batch = max(4096 // len(groups), 256)
+        y = self._draw_until(draw, target, tolerance, batch)
+        return self.from_model_space(y.transpose(0, 1))
 
     def _joint_shocks(self, groups: Sequence[int], state: Tensor) -> Tensor:
         """Shocks for :meth:`Decoder.sample`, correlated between groups.

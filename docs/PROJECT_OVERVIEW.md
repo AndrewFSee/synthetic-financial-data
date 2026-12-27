@@ -269,7 +269,8 @@ No model passes TSTR on AAPL: the average gap is 2 to 3 standard errors for all 
   together afterwards: they share the same training period, and their daily shocks are drawn with the
   correlations measured on the training data, separately for calm and turbulent days. On 25 US stocks
   the average return correlation is 0.34 (real 0.41; 0 without it), and each stock stays as realistic
-  on its own. Correlations in crashes are still too low (0.50 against 0.68).
+  on its own. Correlations in crashes are still too low (0.50 against 0.68). With `--volatility`, the
+  average volatility of the tickers is chosen, and correlations rise and fall with it.
 
 VAE, one model per ticker against one model trained on 30 tickers (mean of 3 seeds, 8 samples
 per model):

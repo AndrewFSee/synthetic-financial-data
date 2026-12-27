@@ -19,7 +19,8 @@ the volatility of a random training window.
 
 ``--joint`` (VAE trained on several tickers) makes the tickers move together: window ``i`` of
 every file covers the same synthetic days. The files are named
-``<model>_<run>_joint_<TICKER>.npz``.
+``<model>_<run>_joint_<TICKER>.npz``. With ``--joint``, ``--volatility`` sets the average
+volatility of the generated tickers, so calm and volatile stocks keep their differences.
 """
 
 from __future__ import annotations
@@ -73,7 +74,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=None,
         metavar="PERCENT",
         help="VAE: annualized volatility of the windows in percent, one value or LOW HIGH "
-        "(default: as in the training windows)",
+        "(default: as in the training windows); with --joint, the tickers' average",
     )
     parser.add_argument(
         "--joint",
@@ -141,21 +142,25 @@ def latent_sampler(gen_cfg: dict) -> str:
     return gen_cfg.get("latent_sampler", "auto") if gen_cfg.get("use_copula", True) else "prior"
 
 
-def volatility_targets(
-    percent: Sequence[float], n: int, model, ticker_data: dict, interval: str, group
-) -> torch.Tensor:
-    """Annualized volatility in percent (one value or low, high) -> ``n`` scaled targets."""
-    low, high = percent[0], percent[-1]
-    if len(percent) > 2 or not 0 < low <= high:
-        raise ValueError("Give one positive volatility, or a low and a high one.")
+def percent_per_unit(model, ticker_data: dict, interval: str) -> float:
+    """Annualized volatility in percent of a ticker whose scaled returns have volatility 1."""
     if getattr(model, "regime_driver", None) is None:
         raise ValueError("Only a VAE trained with regime_conditioning can take a volatility.")
     if interval not in BARS_PER_YEAR:
         raise ValueError(f"Can't annualize {interval} bars; use one of {list(BARS_PER_YEAR)}.")
-    # The volatility of the return feature in scaled units, over a year in percent.
     scale = ticker_data["scaler"]["scale"][model.regime_driver]
-    to_percent = 100 * BARS_PER_YEAR[interval] ** 0.5 * scale
-    trained = model.training_volatility(group) * to_percent
+    return 100 * BARS_PER_YEAR[interval] ** 0.5 * scale
+
+
+def volatility_targets(percent: Sequence[float], n: int, trained: torch.Tensor) -> torch.Tensor:
+    """Volatility of each of ``n`` windows, from one value or (low, high).
+
+    ``trained`` holds the training windows' volatilities, in the same units, and is used to
+    tell the user about the range the model has seen.
+    """
+    low, high = percent[0], percent[-1]
+    if len(percent) > 2 or not 0 < low <= high:
+        raise ValueError("Give one positive volatility, or a low and a high one.")
     lo, mid, hi = trained.min(), trained.median(), trained.max()
     logger.info("Volatility in training: %.0f%% to %.0f%%, median %.0f%%", lo, hi, mid)
     if low < lo or high > hi:
@@ -166,7 +171,7 @@ def volatility_targets(
             lo,
             hi,
         )
-    return (low + (high - low) * torch.rand(n)) / to_percent
+    return low + (high - low) * torch.rand(n)
 
 
 def sample_joint(
@@ -177,19 +182,32 @@ def sample_joint(
     gen_cfg: dict,
     device,
     batch_size: int,
+    percent: Optional[Sequence[float]] = None,
+    scales: Optional[torch.Tensor] = None,
 ) -> dict:
-    """Draw ``n`` scaled windows per ticker that cover the same synthetic days."""
+    """Draw ``n`` scaled windows per ticker that cover the same synthetic days.
+
+    ``percent`` (one value, or low and high) chooses the tickers' average volatility;
+    ``scales`` holds each ticker's :func:`percent_per_unit`.
+    """
     if len(tickers) < 2 or not hasattr(model, "generate_joint"):
         raise ValueError(
             "--joint needs a VAE trained on several tickers, and at least two of them."
         )
+    groups = [trained.index(t) for t in tickers]
+    targets = None
+    if percent is not None:
+        logger.info("Choosing the average volatility of the %d tickers.", len(tickers))
+        targets = volatility_targets(percent, n, model.joint_training_volatility(groups, scales))
     chunks = [
         model.generate_joint(
             min(batch_size, n - start),
-            [trained.index(t) for t in tickers],
+            groups,
             device,
             temperature=gen_cfg.get("temperature", 1.0),
             sampler=latent_sampler(gen_cfg),
+            volatility=None if targets is None else targets[start : start + batch_size],
+            scales=scales,
         ).cpu()
         for start in range(0, n, batch_size)
     ]
@@ -250,13 +268,25 @@ def main(argv=None) -> None:
     percent = gen_cfg.get("volatility")
     if isinstance(percent, (int, float)):
         percent = [percent]
+    interval = data_cfg.get("interval", "1d")
     joint_windows = {}
     if joint:
         try:
+            scales = None
             if percent is not None:
-                raise ValueError("--joint and --volatility can't be combined.")
+                scales = torch.tensor(
+                    [percent_per_unit(model, trained[t], interval) for t in tickers]
+                )
             joint_windows = sample_joint(
-                model, tickers, list(trained), num_samples, gen_cfg, device, args.batch_size
+                model,
+                tickers,
+                list(trained),
+                num_samples,
+                gen_cfg,
+                device,
+                args.batch_size,
+                percent,
+                scales,
             )
         except ValueError as exc:
             logger.error("%s", exc)
@@ -266,11 +296,10 @@ def main(argv=None) -> None:
         chunks = [joint_windows[ticker]] if joint else []
         try:
             targets = None
-            if percent is not None:
-                interval = data_cfg.get("interval", "1d")
-                targets = volatility_targets(
-                    percent, num_samples, model, trained[ticker], interval, group
-                )
+            if percent is not None and not joint:
+                unit = percent_per_unit(model, trained[ticker], interval)
+                seen = model.training_volatility(group) * unit
+                targets = volatility_targets(percent, num_samples, seen) / unit
             for start in range(0, 0 if joint else num_samples, args.batch_size):
                 n = min(args.batch_size, num_samples - start)
                 vol = None if targets is None else targets[start : start + n]

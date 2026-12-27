@@ -316,8 +316,17 @@ def test_generate_jointly(tmp_path):
 
     assert abs(correlation("vae_copula_AAA+BBB")) < 0.1
     assert correlation("vae_copula_AAA+BBB_joint", "--joint") > 0.4
+    # With --volatility, the average of the two tickers' volatilities is chosen.
+    name = ["--output-name", "chosen", "--joint"]
+    assert correlation("chosen", *name, "--volatility", "15") > 0.4
+    volatility = []
+    for ticker in ("AAA", "BBB"):
+        with np.load(tmp_path / f"chosen_{ticker}.npz") as z:
+            volatility.append(z["windows"][..., 0].std(axis=1) * np.sqrt(252) * 100)
+    np.testing.assert_allclose(np.mean(volatility, axis=0), 15, rtol=0.051)
+    assert np.std(volatility[0] / volatility[1]) > 0.02  # not each ticker at 15%
     base = ["--checkpoint", ckpt, "--output-dir", str(tmp_path / "bad"), "--joint"]
-    for args in (["--tickers", "AAA"], ["--volatility", "15"], ["--latent-sampler", "copula"]):
+    for args in (["--tickers", "AAA"], ["--volatility", "9999"], ["--latent-sampler", "copula"]):
         with pytest.raises(SystemExit):
             generate.main(base + args)
 
