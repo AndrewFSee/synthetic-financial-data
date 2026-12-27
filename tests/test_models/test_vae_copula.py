@@ -957,3 +957,22 @@ def test_joint_sampler_state_round_trip():
     # Checkpoints from before joint generation lack its buffers.
     old = {k: v for k, v in vae.state_dict().items() if not k.startswith("joint_")}
     VAECopula(regime_driver=0, num_groups=3, **kwargs).load_state_dict(old)
+
+
+def test_generate_joint_at_volatility():
+    """The scaled average over the tickers hits each target; the links stay."""
+    vae = _joint_vae()
+    scales = torch.tensor([10.0, 30.0])
+    seen = vae.joint_training_volatility([0, 2], scales)
+    assert len(seen) == (vae.joint_index[2] >= 0).sum()
+    target = torch.linspace(float(seen.quantile(0.2)), float(seen.quantile(0.8)), 80)
+    x = vae.generate_joint(80, [0, 2], volatility=target, scales=scales)
+    assert x.shape == (2, 80, 10, 2)
+    achieved = x[..., 0].std(dim=2, unbiased=False)
+    average = (scales[:, None] * achieved).mean(dim=0)
+    assert (average / target - 1).abs().max() < 0.051
+    assert np.corrcoef(x[..., 0].reshape(2, -1).numpy())[0, 1] > 0.6
+    with pytest.raises(ValueError, match="can't produce"):
+        vae.generate_joint(5, [0, 2], volatility=torch.full((5,), 1e5), scales=scales)
+    with pytest.raises(ValueError, match="80 volatilities"):
+        vae.generate_joint(5, [0, 2], volatility=target)
