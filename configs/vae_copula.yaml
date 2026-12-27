@@ -108,3 +108,6 @@ generation:
   # Annualized volatility of every window in percent: one value, or [low, high] for an even
   # spread. null: each window takes a random training window's. Not with "copula".
   volatility: null
+  # For a model trained on several tickers: make them move together (window i of every
+  # ticker's file covers the same synthetic days). Not with "copula" or volatility.
+  joint: false

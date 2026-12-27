@@ -104,6 +104,10 @@ class VAECopula(nn.Module):
 
     # Training windows whose latents generate_at_volatility() reuses for one target.
     NEAR_FRACTION, MIN_NEAR = 0.05, 20
+    # Joint generation: quantiles of the market's daily volatility that separate the day
+    # states, and the days of data at which a pair's correlation counts as much as the average.
+    DAY_STATES = (0.2, 0.4, 0.6, 0.8, 0.95)
+    SHRINK_DAYS = 20
 
     def __init__(
         self,
@@ -154,6 +158,11 @@ class VAECopula(nn.Module):
         self.register_buffer("posterior_regime", torch.empty(0))
         # Which group (ticker) each stored window came from; empty if trained on one.
         self.register_buffer("posterior_group", torch.empty(0, dtype=torch.long))
+        # Joint generation, see fit_joint_sampler(): the stored window of each group on each
+        # date (-1: none), the state of each day, and the shock correlations per state.
+        self.register_buffer("joint_index", torch.empty(0, 0, dtype=torch.long))
+        self.register_buffer("joint_state", torch.empty(0, 0, dtype=torch.long))
+        self.register_buffer("joint_corr", torch.empty(0, 0, 0))
         pf = [list(map(float, f)) for f in (power_features or [])]
         pf = pf if recon_loss == "gaussian" else []
         self.register_buffer(
@@ -424,6 +433,7 @@ class VAECopula(nn.Module):
         # The stored posteriors are sized by the training set, so adopt the
         # checkpoint's shape before the default (shape-checking) load.
         names = ("posterior_mu", "posterior_log_var", "posterior_regime", "posterior_group")
+        names += ("joint_index", "joint_state", "joint_corr")
         for name in names:
             key = prefix + name
             if key in state_dict:
@@ -431,7 +441,7 @@ class VAECopula(nn.Module):
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
-        # Checkpoints from before posterior sampling (or log features) existed lack
+        # Checkpoints from before posterior or joint sampling (or log features) existed lack
         # these buffers: keep them empty ("auto" then uses the copula; no transform).
         power = ("index", "bound", "offset", "lambda")
         optional = names + tuple(f"power_feature_{p}" for p in power)
@@ -565,6 +575,124 @@ class VAECopula(nn.Module):
     ) -> None:
         """Alias of :meth:`fit_latent_sampler` (kept for backward compatibility)."""
         self.fit_latent_sampler(dataloader, device)
+
+    @torch.no_grad()
+    def fit_joint_sampler(
+        self,
+        windows: Tensor,
+        dates: Tensor,
+        device: torch.device = torch.device("cpu"),
+        chunk_size: int = 4096,
+    ) -> None:
+        """Learn how the groups (tickers) move together, for :meth:`generate_joint`.
+
+        The network models one ticker at a time. Two things tie the tickers together:
+
+        * **The period.** Windows of the same dates share their market conditions, so the
+          stored windows are lined up by date.
+        * **The daily shocks.** Given z and the regime, the model's shocks are independent
+          within a ticker, but in the data they are correlated between tickers. This measures
+          those correlations from the training windows (:meth:`Decoder.innovations`).
+
+        Correlations are higher on turbulent days (0.2 between the return shocks of 25 US
+        stocks in calm markets, 0.5 in crises), so they are estimated separately per day
+        state: days are grouped by the decoder's own volatility for that day, averaged over
+        the tickers. Each pair's estimate is shrunk toward the average pair, more so with few
+        shared days.
+
+        Call it after :meth:`fit_latent_sampler`, with the windows in the same order.
+
+        Args:
+            windows: The (scaled) training windows, shape (n, seq_length, input_dim).
+            dates: Position of each window's first day in a calendar shared by the groups, or
+                -1 to leave it out, shape (n,).
+            device: Compute device.
+            chunk_size: Windows per forward pass.
+        """
+        if self.regime_driver is None:
+            raise ValueError("Joint generation needs a model with a regime_driver.")
+        if not len(windows) == len(dates) == len(self.posterior_group):
+            raise ValueError("Pass the windows given to fit_latent_sampler(), with their groups.")
+        self.eval()
+        group, n_groups = self.posterior_group.cpu(), int(self.posterior_group.max()) + 1
+        n_steps, n_feat = windows.shape[1:]
+        used = torch.nonzero(dates >= 0).squeeze(1)
+        if len(used) == 0:
+            logger.warning("The tickers share no complete window; no joint generation.")
+            return
+        calendar, day = torch.unique(dates[used], return_inverse=True)
+        index = torch.full((n_groups, len(calendar)), -1, dtype=torch.long)
+        index[group[used], day] = used
+
+        eps = torch.zeros(n_groups, len(calendar), n_steps, n_feat)
+        log_var = torch.zeros(n_groups, len(calendar), n_steps)
+        for c in torch.arange(len(used)).split(chunk_size):
+            i = used[c]
+            mu = self.posterior_mu[i].to(device)
+            std = torch.exp(0.5 * self.posterior_log_var[i]).to(device)
+            regime = self.posterior_regime[i].to(device)
+            groups = group[i].to(device) if self.num_groups else None
+            y = self.to_model_space(windows[i].to(device))
+            z = self._condition(mu + std * torch.randn_like(mu), regime, groups)
+            eps[group[i], day[c]] = self.decoder.innovations(y, z)[0].cpu()
+            expected = self.decoder.forward_dist(self._condition(mu, regime, groups))[1]
+            log_var[group[i], day[c]] = expected[..., self.regime_driver].cpu()
+
+        have = (index >= 0).float()  # (groups, dates)
+        market = log_var.sum(dim=0) / have.sum(dim=0)[:, None]
+        edges = torch.quantile(market.flatten(), torch.tensor(self.DAY_STATES))
+        state = torch.searchsorted(edges, market.contiguous())
+        corr = [
+            self._shock_correlation(
+                eps[:, state == s].permute(0, 2, 1),
+                have[:, :, None].expand(-1, -1, n_steps)[:, state == s],
+                n_steps,
+            )
+            for s in range(len(edges) + 1)
+        ]
+        self.joint_index = index.to(self.copula_mean.device)
+        self.joint_state = state.to(self.copula_mean.device)
+        self.joint_corr = torch.stack(corr).to(self.copula_mean.device)
+        logger.info("Fitted joint sampler: %d tickers, %d dates.", n_groups, len(calendar))
+
+    def _shock_correlation(self, eps: Tensor, have: Tensor, n_steps: int) -> Tensor:
+        """Correlation matrix of the shocks of all (group, feature) pairs.
+
+        Args:
+            eps: Shocks, shape (groups, features, days); 0 where missing.
+            have: 1 where the group has data, shape (groups, days).
+            n_steps: Window length, i.e. how often each day occurs in overlapping windows.
+
+        Returns:
+            Matrix of size groups * features, with the identity within each group.
+        """
+        n_groups, n_feat, n_days = eps.shape
+        size = n_groups * n_feat
+        x = eps.reshape(size, n_days).double()
+        mask = have.double().repeat_interleave(n_feat, dim=0)
+        power = x.pow(2) @ mask.T  # sum of squares of row i over the days that j has too
+        corr = (x @ x.T) / torch.sqrt(power * power.T).clamp(min=1e-12)
+        days = (mask @ mask.T) / n_steps
+
+        # Shrink toward the average over ticker pairs, per pair of features.
+        between = ~torch.eye(n_groups, dtype=torch.bool)
+        blocks = corr.view(n_groups, n_feat, n_groups, n_feat).transpose(1, 2)[between]
+        weight = days.view(n_groups, n_feat, n_groups, n_feat).transpose(1, 2)[between]
+        average = (blocks * weight).sum(dim=0) / weight.sum(dim=0).clamp(min=1e-12)
+        corr = (days * corr + self.SHRINK_DAYS * average.repeat(n_groups, n_groups)) / (
+            days + self.SHRINK_DAYS
+        )
+        # The model already makes a ticker's own shocks independent across features.
+        within = torch.eye(n_groups, dtype=torch.bool)
+        within = within.repeat_interleave(n_feat, 0).repeat_interleave(n_feat, 1)
+        corr = torch.where(within, torch.eye(size, dtype=torch.double), corr)
+        # Pairwise estimates need not form a valid correlation matrix: clip the eigenvalues,
+        # then whiten each ticker's block, so that it is the identity again.
+        values, vectors = torch.linalg.eigh((corr + corr.T) / 2)
+        corr = (vectors * values.clamp(min=1e-3)) @ vectors.T
+        values, vectors = torch.linalg.eigh(torch.where(within, corr, 0.0))
+        whiten = (vectors / torch.sqrt(values)) @ vectors.T
+        return (whiten @ corr @ whiten).float()
 
     def _copula(self):
         copula = get_copula(self.copula_type, len(self.copula_mean), df=self.copula_df)
@@ -711,6 +839,90 @@ class VAECopula(nn.Module):
             f"The model can't produce the requested volatility for {len(todo)} of {len(target)} "
             "windows; choose one closer to the training range."
         )
+
+    @torch.no_grad()
+    def generate_joint(
+        self,
+        num_samples: int,
+        groups: Sequence[int],
+        device: torch.device = torch.device("cpu"),
+        temperature: float = 1.0,
+        sampler: str = "auto",
+    ) -> Tensor:
+        """Generate windows of several groups (tickers) that cover the same days.
+
+        Each sample picks a random training period that all the groups have, takes every
+        group's latent and regime from it, and draws the daily shocks jointly (see
+        :meth:`fit_joint_sampler`). Each group's own windows follow the same distribution as
+        with :meth:`generate`, except that only the shared periods are used.
+
+        Args:
+            num_samples: Number of joint samples.
+            groups: Group indices, in the order of the output.
+            device: Compute device.
+            temperature: Scales the latent spread, as in :meth:`generate`.
+            sampler: "auto", "posterior" or "prior" (z from N(0, I); the regimes and the
+                shocks still move together). The copula has no dates, so it can't be used.
+
+        Returns:
+            Windows, shape (len(groups), num_samples, seq_length, input_dim).
+        """
+        self.eval()
+        sampler = self._resolve_sampler(sampler)
+        if sampler == "copula":
+            raise ValueError("The copula sampler can't generate jointly; use posterior or prior.")
+        if self.joint_index.numel() == 0:
+            raise ValueError("The model has no joint sampler; retrain it on several tickers.")
+        rows = self.joint_index.cpu()[list(groups)]
+        shared = torch.nonzero((rows >= 0).all(dim=0)).squeeze(1)
+        if len(shared) == 0:
+            raise ValueError("These tickers have no training period in common.")
+        pick = shared[torch.randint(0, len(shared), (num_samples,))]
+        shocks = self._joint_shocks(groups, self.joint_state[pick].to(device))
+
+        out = []
+        for k, group in enumerate(groups):
+            row = rows[k, pick]
+            mu = self.posterior_mu[row].to(device)
+            if sampler == "posterior":
+                std = torch.exp(0.5 * self.posterior_log_var[row]).to(device)
+                z = mu + temperature * std * torch.randn_like(mu)
+            else:
+                z = temperature * torch.randn_like(mu)
+            regime = self.posterior_regime[row].to(device)
+            hot = torch.full((num_samples,), group, device=device) if self.num_groups else None
+            y = self.decoder.sample(self._condition(z, regime, hot), eps=shocks[k])
+            out.append(self.from_model_space(y))
+        return torch.stack(out)
+
+    def _joint_shocks(self, groups: Sequence[int], state: Tensor) -> Tensor:
+        """Shocks for :meth:`Decoder.sample`, correlated between groups.
+
+        Args:
+            groups: Group indices.
+            state: State of each day, shape (n, seq_length).
+
+        Returns:
+            Shocks, shape (len(groups), n, seq_length, features). Each group's are distributed
+            exactly like the decoder's own: independent over days and features, with the
+            same tails.
+        """
+        n_feat = self.decoder.output_proj.out_features
+        rows = torch.tensor([g * n_feat + f for g in groups for f in range(n_feat)])
+        corr = self.joint_corr.cpu()[:, rows][:, :, rows]
+        root = torch.linalg.cholesky(corr.double()).to(state.device, torch.float32)
+        flat = state.flatten()
+        eps = torch.randn(len(flat), len(rows), device=state.device)
+        for s in range(len(root)):
+            eps[flat == s] = eps[flat == s] @ root[s].T
+        eps = eps.view(len(flat), len(groups), n_feat)
+        df = self.decoder.noise_df()
+        if df is not None:
+            # A multivariate Student-t per feature: one chi-square per day for all tickers, so
+            # extreme days tend to be shared.
+            chi2 = torch.distributions.Chi2(df).sample((len(flat), 1))
+            eps = eps * torch.sqrt((df - 2.0) / chi2)
+        return eps.transpose(0, 1).reshape(len(groups), *state.shape, n_feat)
 
     @torch.no_grad()
     def generate(

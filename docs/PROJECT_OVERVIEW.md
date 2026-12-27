@@ -265,7 +265,11 @@ No model passes TSTR on AAPL: the average gap is 2 to 3 standard errors for all 
   scaled value for all of them. The wick transform needs that.
 - **The VAE gets the ticker as an input** to its encoder and decoder, and by default samples only from
   that ticker's training windows. The other models don't know the ticker.
-- **Each window covers one ticker**, so the model doesn't learn how stocks move together.
+- **The network sees one ticker at a time.** For the VAE, `synfin-generate --joint` ties the tickers
+  together afterwards: they share the same training period, and their daily shocks are drawn with the
+  correlations measured on the training data, separately for calm and turbulent days. On 25 US stocks
+  the average return correlation is 0.34 (real 0.41; 0 without it), and each stock stays as realistic
+  on its own. Correlations in crashes are still too low (0.50 against 0.68).
 
 VAE, one model per ticker against one model trained on 30 tickers (mean of 3 seeds, 8 samples
 per model):
@@ -330,7 +334,8 @@ better. Work to compare with:
 **Next steps for this repo:**
 - **More controllable generation** (CoFinDiff-style). The VAE's volatility and ticker can be chosen;
   the trend can't yet, and neither can anything in the diffusion models.
-- **Joint generation of several tickers**, so that synthetic stocks move together.
+- **Stronger links in crashes** for joint generation, and an evaluation that scores how stocks move
+  together.
 
 ## How to run
 
