@@ -117,6 +117,7 @@ class VAECopula(nn.Module):
     # Without the split at 0.98, ordinary turbulence is as strongly linked as a crash.
     DAY_STATES = (0.2, 0.4, 0.6, 0.8, 0.95, 0.98)
     SHRINK_DAYS = 20
+    MAX_STRETCH = 0.5  # bound of the volatility correction, about 0.1 in practice
 
     def __init__(
         self,
@@ -172,6 +173,8 @@ class VAECopula(nn.Module):
         self.register_buffer("joint_index", torch.empty(0, 0, dtype=torch.long))
         self.register_buffer("joint_state", torch.empty(0, 0, dtype=torch.long))
         self.register_buffer("joint_corr", torch.empty(0, 0, 0))
+        # Correction of the volatility on turbulent days, per feature; see _fit_stretch().
+        self.register_buffer("joint_stretch", torch.empty(0))
         pf = [list(map(float, f)) for f in (power_features or [])]
         pf = pf if recon_loss == "gaussian" else []
         self.register_buffer(
@@ -442,7 +445,7 @@ class VAECopula(nn.Module):
         # The stored posteriors are sized by the training set, so adopt the
         # checkpoint's shape before the default (shape-checking) load.
         names = ("posterior_mu", "posterior_log_var", "posterior_regime", "posterior_group")
-        names += ("joint_index", "joint_state", "joint_corr")
+        names += ("joint_index", "joint_state", "joint_corr", "joint_stretch")
         for name in names:
             key = prefix + name
             if key in state_dict:
@@ -617,6 +620,11 @@ class VAECopula(nn.Module):
         correlations of the generated and the real windows per state, correct, and repeat.
         This doesn't change the distribution of any single ticker.
 
+        The decoder also makes turbulent days too calm: its volatility for the return is right
+        on average days, but 11-17% too low at five times that level, so the worst days came
+        out too mild. One number, fitted before the calibration, corrects this in joint
+        generation (:meth:`_fit_stretch`).
+
         Call it after :meth:`fit_latent_sampler`, with the windows in the same order.
 
         Args:
@@ -645,6 +653,7 @@ class VAECopula(nn.Module):
         real = torch.zeros(n_groups, len(calendar), n_steps, n_feat)  # in model space
         eps = torch.zeros_like(real)
         log_var = torch.zeros(n_groups, len(calendar), n_steps)
+        predicted, squares = [], []  # the return's log-variance and squared residuals
         for c in torch.arange(len(used)).split(chunk_size):
             i = used[c]
             mu = self.posterior_mu[i].to(device)
@@ -657,6 +666,12 @@ class VAECopula(nn.Module):
             eps[group[i], day[c]] = self.decoder.innovations(y, z)[0].cpu()
             expected = self.decoder.forward_dist(self._condition(mu, regime, groups))[1]
             log_var[group[i], day[c]] = expected[..., self.regime_driver].cpu()
+            mean, sampled = (p[..., self.regime_driver] for p in self.decoder.forward_dist(z))
+            predicted.append(sampled.cpu())
+            squares.append((y[..., self.regime_driver] - mean).pow(2).cpu())
+        stretch = torch.zeros(n_feat)
+        stretch[self.regime_driver] = self._fit_stretch(torch.cat(predicted), torch.cat(squares))
+        self.joint_stretch = stretch.to(self.copula_mean.device)
 
         have = (index >= 0).float()  # (groups, dates)
         market = log_var.sum(dim=0) / have.sum(dim=0)[:, None]
@@ -692,6 +707,27 @@ class VAECopula(nn.Module):
             corr = _valid_correlation(corr)
         self._store_joint_corr(corr)
         logger.info("Fitted joint sampler: %d tickers, %d dates.", n_groups, len(calendar))
+
+    def _fit_stretch(self, log_var: Tensor, squares: Tensor) -> float:
+        """How much too compressed the predicted log-variance is on turbulent days.
+
+        Finds b such that ``log_var + b * max(log_var, 0)`` fits the squared residuals
+        ``squares`` best (Gaussian maximum likelihood). Only days above the ticker's average
+        volatility (0 in scaled units) count and are changed: also correcting the calm days,
+        or other features, made single tickers slightly easier to tell from real ones.
+        """
+        turbulent = log_var > 0
+        x, r2 = log_var[turbulent].double(), squares[turbulent].double()
+        b = 0.0
+        if len(x) == 0:
+            return b
+        for _ in range(50):  # Newton's method on a convex function
+            u = r2 * torch.exp(-(1 + b) * x)
+            step = float((x * (u - 1)).sum() / (x.pow(2) * u).sum().clamp(min=1e-12))
+            b = min(max(b + step, -self.MAX_STRETCH), self.MAX_STRETCH)
+            if abs(step) < 1e-6:
+                break
+        return b
 
     def _store_joint_corr(self, corr: Tensor) -> None:
         """Set ``joint_corr`` from matrices per state and feature, (states, F, groups, groups)."""
@@ -738,7 +774,8 @@ class VAECopula(nn.Module):
         if shift is not None:
             regime = regime + shift.to(device)
         hot = torch.full((len(row),), group, device=device) if self.num_groups else None
-        return self.decoder.sample(self._condition(z, regime, hot), eps=eps)
+        stretch = self.joint_stretch if len(self.joint_stretch) else None  # older checkpoints
+        return self.decoder.sample(self._condition(z, regime, hot), eps=eps, stretch=stretch)
 
     def _pair_correlation(self, x: Tensor, have: Tensor, n_steps: int) -> Tensor:
         """Correlation between groups per feature, shrunk toward the average pair.
@@ -968,7 +1005,8 @@ class VAECopula(nn.Module):
         Each sample picks a random training period that all the groups have, takes every
         group's latent and regime from it, and draws the daily shocks jointly (see
         :meth:`fit_joint_sampler`). Each group's own windows follow the same distribution as
-        with :meth:`generate`, except that only the shared periods are used.
+        with :meth:`generate`, except that only the shared periods are used and that turbulent
+        days are more volatile, as in the data.
 
         With ``volatility``, the average volatility of the groups is chosen instead. Each
         sample then uses a training period of similar average volatility, with all regimes

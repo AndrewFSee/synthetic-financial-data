@@ -346,25 +346,27 @@ synfin-train --model vae_copula --tickers AAPL MSFT JPM
 synfin-generate --checkpoint checkpoints/vae_copula_AAPL+MSFT+JPM.pt --joint   # writes ..._joint_AAPL.npz, etc.
 ```
 
-All tickers take their market conditions from the same training period, and their daily shocks are correlated, more strongly on turbulent days. After training, these correlations are calibrated until the generated returns are as correlated as the real ones, separately for calm, turbulent and crash days; this doesn't retrain the network. For 25 large US companies (one 30-ticker model, mean of 3 seeds, 1,500 joint windows each):
+All tickers take their market conditions from the same training period, and their daily shocks are correlated, more strongly on turbulent days. After training, these correlations are calibrated until the generated returns are as correlated as the real ones, separately for calm, turbulent and crash days. The volatility of turbulent days, which the network predicts 11–17% too low at the extreme, is corrected too. Neither step retrains the network. For 25 large US companies (one 30-ticker model, mean of 3 seeds, 4,000 joint windows each):
 
 | | Real (training period) | Without `--joint` | With `--joint` |
 |---|---|---|---|
-| Average return correlation | 0.41 | 0.00 | **0.40** |
+| Average return correlation | 0.41 | 0.00 | **0.41** |
 | … in the calmest quarter of windows | 0.17 | 0.00 | **0.17** |
 | … in the most turbulent 5% | 0.68 | 0.00 | **0.67** |
-| Average volume correlation | 0.34 | 0.00 | **0.33** |
-| Volatility of an equal-weight portfolio* | 0.66 | 0.19 | **0.63** |
-| Its worst day in 100* | −1.86 | −0.47 | **−1.75** |
-| Its worst day in 1,000* | −6.15 | −0.70 | **−4.80** |
+| Average volume correlation | 0.34 | 0.00 | **0.32** |
+| Volatility of an equal-weight portfolio* | 0.66 | 0.19 | **0.66** |
+| Its worst day in 100* | −1.86 | −0.48 | **−1.80** |
+| Its worst day in 1,000* | −6.15 | −0.70 | **−5.37** |
+| Its worst day in 7 years*† | −7.27 | −0.80 | **−7.15** |
 
 \* In units of one stock's daily standard deviation, with every stock scaled to the same volatility.
+† The length of the real training period. Generated: the median over 900 simulated histories of that length.
 
-- **The very worst days are still too mild.** Stocks now fall together about as much as real ones in a crash, but the portfolio's worst day in 1,000 is only about 80% as bad as the real one. Don't rely on it for extreme portfolio losses.
-- **Each stock on its own is as realistic as before:** realism is 0.899 with `--joint` and 0.901 without (8 tickers), with the same memorization rate.
-- **The correlations are those of the training period,** which includes March 2020. In the calmer test period the real average was only 0.15. They rest on few crashes: March 2020 dominates the most turbulent days.
+- **The worst days are as severe as the real ones, but those are only a few days in March 2020.** The worst day of a simulated 7-year history is typically −7.2 (real −7.3), but it ranges from −4 to −12 (90% of histories), and the second- and third-worst days are about 10% milder than the real ones. The model hasn't seen other kinds of crashes, so don't rely on it alone for extreme portfolio losses.
+- **Each stock on its own is as realistic as before:** realism is 0.902 with `--joint` and 0.901 without (8 tickers), with the same memorization rate.
+- **The correlations are those of the training period,** which includes March 2020. In the calmer test period the real average was only 0.15. March 2020 also dominates the most turbulent days.
 - **Only shared periods are used.** Tickers with short histories limit the choice: all 30 tickers together have 221 training windows in common, against 1,717 for the 25 with full histories. Pick tickers with `--tickers`.
-- It needs a model trained with a version that supports it; older checkpoints have to be retrained. It works with the `posterior` (default) and `prior` samplers, but `prior` weakens the links (average correlation 0.29).
+- It needs a model trained with a version that supports it; older checkpoints have to be retrained. It works with the `posterior` (default) and `prior` samplers, but `prior` weakens the links (average correlation 0.28) and makes crashes far too mild (worst day in 1,000: −2.7). Models trained before a correction was added keep working, without it.
 - `synfin-evaluate` scores one ticker at a time, so it doesn't measure how well they move together. `synfin-generate` prints the average return correlation.
 
 **Choosing the market's volatility.** With `--joint`, `--volatility` sets the average volatility of the generated tickers rather than each one's, so calm stocks stay calmer than volatile ones:
@@ -377,11 +379,11 @@ The average of every joint window lands within 5% of the target. For KO and NVDA
 
 | Average volatility | Return correlation, real | Generated | Portfolio volatility, real | Generated |
 |---|---|---|---|---|
-| 15% | 0.20 | 0.18 | 7.2% | 7.1% |
+| 15% | 0.20 | 0.17 | 7.2% | 7.0% |
 | 20% | 0.25 | 0.23 | 10.7% | 10.4% |
-| 30% | 0.40 | 0.41 | 20.1% | 19.8% |
-| 43% | 0.49 | 0.55 | 30.6% | 32.3% |
-| 87% | 0.72 | 0.75 | 80.1% | 79.7% |
+| 30% | 0.40 | 0.40 | 20.1% | 19.8% |
+| 43% | 0.49 | 0.52 | 30.6% | 31.3% |
+| 87% | 0.72 | 0.68 | 80.1% | 75.6% |
 
 The last two rows rest on only 23 and 32 overlapping real windows. Every pool tested covered its whole training range. Above it, large pools of stocks may not reach the target; the command then stops with an error, which can take a few minutes without a GPU.
 
