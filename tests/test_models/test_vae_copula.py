@@ -998,3 +998,42 @@ def test_joint_shocks_link_only_the_same_feature():
     different = torch.arange(6)[:, None] % 2 != torch.arange(6) % 2
     assert (corr[:, different] == 0).all()
     assert torch.linalg.eigvalsh(corr).min() > 0
+
+
+def test_joint_stretch_corrects_turbulent_days():
+    """The fit finds how far the volatility is compressed on turbulent days, and undoes it."""
+    vae = _joint_vae()
+    log_var = torch.randn(200_000) * 1.5
+    true = log_var + 0.2 * log_var.clamp(min=0)
+    squares = torch.exp(true) * torch.randn_like(true).pow(2)
+    assert abs(vae._fit_stretch(log_var, squares) - 0.2) < 0.02
+    assert abs(vae._fit_stretch(true, squares)) < 0.02  # already right
+    assert vae._fit_stretch(-log_var.abs(), squares) == 0.0  # no turbulent day
+    assert vae._fit_stretch(log_var, squares * 1e6) == vae.MAX_STRETCH
+
+    # Only turbulent days of the chosen feature change.
+    z = vae._condition(torch.randn(500, vae.latent_dim), torch.randn(500), torch.zeros(500).long())
+    eps = torch.randn(500, 10, 2)
+    with torch.no_grad():
+        mean, log_var = vae.decoder.forward_dist(z)
+        before = vae.decoder.sample(z, eps=eps) - mean
+        after = vae.decoder.sample(z, eps=eps, stretch=torch.tensor([0.2, 0.0])) - mean
+    ratio = after / before
+    assert torch.allclose(ratio[..., 1], torch.ones(500, 10), atol=1e-3)
+    expected = torch.exp(0.1 * log_var[..., 0].clamp(min=0))
+    assert (log_var[..., 0] > 0).any() and (log_var[..., 0] < 0).any()
+    assert torch.allclose(ratio[..., 0], expected, atol=1e-2)
+
+
+def test_joint_checkpoint_without_stretch_still_loads():
+    """Joint models from before the correction generate as they did, without it."""
+    vae = _joint_vae()
+    old = {k: v for k, v in vae.state_dict().items() if k != "joint_stretch"}
+    other = _joint_vae()
+    other.joint_stretch = torch.empty(0)
+    other.load_state_dict(old)
+    vae.joint_stretch = torch.zeros(2)
+    torch.manual_seed(0)
+    x = other.generate_joint(20, [0, 1])
+    torch.manual_seed(0)
+    assert torch.equal(x, vae.generate_joint(20, [0, 1]))

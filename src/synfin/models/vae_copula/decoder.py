@@ -322,13 +322,19 @@ class Decoder(nn.Module):
         eps, log_scale = self.innovations(x, z)
         return (log_scale + self._innovation_nll(eps)).mean()
 
-    def sample(self, z: Tensor, eps: Optional[Tensor] = None) -> Tensor:
+    def sample(
+        self, z: Tensor, eps: Optional[Tensor] = None, stretch: Optional[Tensor] = None
+    ) -> Tensor:
         """Draw sequences from the observation model given ``z``.
 
         ``eps`` replaces the independent shocks (see :meth:`innovations`), e.g. with shocks
         that are correlated between sequences; shape (batch, seq_length, output_dim).
+        ``stretch`` (one value per feature) raises the log-variance above 0, i.e. on days more
+        volatile than the feature's average, by that fraction.
         """
         mean, log_var = self.forward_dist(z)
+        if stretch is not None:
+            log_var = log_var + stretch.to(log_var) * log_var.clamp(min=0)
         rho = self.noise_rho()
         df = self.noise_df()
         if eps is not None:
