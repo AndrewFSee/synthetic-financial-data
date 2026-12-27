@@ -26,6 +26,14 @@ def _split_batch(batch, device: torch.device) -> Tuple[Tensor, Optional[Tensor]]
     return batch.to(device), None
 
 
+def _valid_correlation(corr: Tensor) -> Tensor:
+    """Nearby valid correlation matrices: clip the eigenvalues, then restore the unit diagonal."""
+    values, vectors = torch.linalg.eigh((corr + corr.mT) / 2)
+    corr = (vectors * values.clamp(min=1e-3)[..., None, :]) @ vectors.mT
+    scale = torch.sqrt(torch.diagonal(corr, dim1=-2, dim2=-1))
+    return corr / scale[..., None] / scale[..., None, :]
+
+
 class VAECopula(nn.Module):
     """Variational Autoencoder with optional Copula for financial time series.
 
@@ -106,7 +114,8 @@ class VAECopula(nn.Module):
     NEAR_FRACTION, MIN_NEAR = 0.05, 20
     # Joint generation: quantiles of the market's daily volatility that separate the day
     # states, and the days of data at which a pair's correlation counts as much as the average.
-    DAY_STATES = (0.2, 0.4, 0.6, 0.8, 0.95)
+    # Without the split at 0.98, ordinary turbulence is as strongly linked as a crash.
+    DAY_STATES = (0.2, 0.4, 0.6, 0.8, 0.95, 0.98)
     SHRINK_DAYS = 20
 
     def __init__(
@@ -583,6 +592,7 @@ class VAECopula(nn.Module):
         dates: Tensor,
         device: torch.device = torch.device("cpu"),
         chunk_size: int = 4096,
+        calibration_steps: int = 4,
     ) -> None:
         """Learn how the groups (tickers) move together, for :meth:`generate_joint`.
 
@@ -595,10 +605,17 @@ class VAECopula(nn.Module):
           those correlations from the training windows (:meth:`Decoder.innovations`).
 
         Correlations are higher on turbulent days (0.2 between the return shocks of 25 US
-        stocks in calm markets, 0.5 in crises), so they are estimated separately per day
+        stocks in calm markets, 0.55 in crises), so they are estimated separately per day
         state: days are grouped by the decoder's own volatility for that day, averaged over
         the tickers. Each pair's estimate is shrunk toward the average pair, more so with few
-        shared days.
+        shared days. Only shocks of the same feature are linked between tickers.
+
+        The shocks' correlations alone leave the generated returns too weakly correlated in
+        crises (0.53 against 0.68): there the few biggest days, on which stocks move together
+        most, dominate the returns, but count no more than other days among the shocks. So
+        the correlations are then calibrated: simulate the training dates, compare the
+        correlations of the generated and the real windows per state, correct, and repeat.
+        This doesn't change the distribution of any single ticker.
 
         Call it after :meth:`fit_latent_sampler`, with the windows in the same order.
 
@@ -608,6 +625,7 @@ class VAECopula(nn.Module):
                 -1 to leave it out, shape (n,).
             device: Compute device.
             chunk_size: Windows per forward pass.
+            calibration_steps: Rounds of calibration; 0 uses the shocks' own correlations.
         """
         if self.regime_driver is None:
             raise ValueError("Joint generation needs a model with a regime_driver.")
@@ -624,7 +642,8 @@ class VAECopula(nn.Module):
         index = torch.full((n_groups, len(calendar)), -1, dtype=torch.long)
         index[group[used], day] = used
 
-        eps = torch.zeros(n_groups, len(calendar), n_steps, n_feat)
+        real = torch.zeros(n_groups, len(calendar), n_steps, n_feat)  # in model space
+        eps = torch.zeros_like(real)
         log_var = torch.zeros(n_groups, len(calendar), n_steps)
         for c in torch.arange(len(used)).split(chunk_size):
             i = used[c]
@@ -634,6 +653,7 @@ class VAECopula(nn.Module):
             groups = group[i].to(device) if self.num_groups else None
             y = self.to_model_space(windows[i].to(device))
             z = self._condition(mu + std * torch.randn_like(mu), regime, groups)
+            real[group[i], day[c]] = y.cpu()
             eps[group[i], day[c]] = self.decoder.innovations(y, z)[0].cpu()
             expected = self.decoder.forward_dist(self._condition(mu, regime, groups))[1]
             log_var[group[i], day[c]] = expected[..., self.regime_driver].cpu()
@@ -642,57 +662,108 @@ class VAECopula(nn.Module):
         market = log_var.sum(dim=0) / have.sum(dim=0)[:, None]
         edges = torch.quantile(market.flatten(), torch.tensor(self.DAY_STATES))
         state = torch.searchsorted(edges, market.contiguous())
-        corr = [
-            self._shock_correlation(
-                eps[:, state == s].permute(0, 2, 1),
-                have[:, :, None].expand(-1, -1, n_steps)[:, state == s],
-                n_steps,
-            )
-            for s in range(len(edges) + 1)
-        ]
+        have = have.bool()
         self.joint_index = index.to(self.copula_mean.device)
         self.joint_state = state.to(self.copula_mean.device)
-        self.joint_corr = torch.stack(corr).to(self.copula_mean.device)
+
+        def per_state(x: Tensor, state: Tensor, have: Tensor) -> Tensor:
+            days = have[:, :, None].expand(-1, -1, n_steps)
+            return torch.stack(
+                [
+                    self._pair_correlation(x[:, state == s], days[:, state == s], n_steps)
+                    for s in range(len(edges) + 1)
+                ]
+            )
+
+        corr = _valid_correlation(per_state(eps, state, have))
+        target = per_state(real, state, have)
+        # The decoder mixes a ticker's own shocks (x_f = sum_a L_fa eps_a), so a feature's
+        # correlation between tickers is the sum of L_fa^2 times those of the shocks.
+        mixing = self.decoder.noise_mixing()
+        mixing = torch.eye(n_feat) if mixing is None else mixing.cpu()
+        unmix = torch.linalg.inv(mixing.double().pow(2))
+        # Simulate short histories several times over, for a stable comparison.
+        dates_used = torch.arange(len(calendar)).repeat(max(1, -(-2000 // len(calendar))))
+        for _ in range(calibration_steps):
+            self._store_joint_corr(corr)
+            fake = self._simulate_dates(dates_used, device)
+            made = per_state(fake, state[dates_used], have[:, dates_used])
+            corr = corr + torch.einsum("fa,saij->sfij", unmix, target - made)
+            corr = _valid_correlation(corr)
+        self._store_joint_corr(corr)
         logger.info("Fitted joint sampler: %d tickers, %d dates.", n_groups, len(calendar))
 
-    def _shock_correlation(self, eps: Tensor, have: Tensor, n_steps: int) -> Tensor:
-        """Correlation matrix of the shocks of all (group, feature) pairs.
+    def _store_joint_corr(self, corr: Tensor) -> None:
+        """Set ``joint_corr`` from matrices per state and feature, (states, F, groups, groups)."""
+        n_states, n_feat, n_groups, _ = corr.shape
+        full = torch.zeros(n_states, n_groups, n_feat, n_groups, n_feat)
+        for f in range(n_feat):
+            full[:, :, f, :, f] = corr[:, f].float()
+        size = n_groups * n_feat
+        self.joint_corr = full.view(n_states, size, size).to(self.copula_mean.device)
+
+    def _simulate_dates(self, dates: Tensor, device: torch.device) -> Tensor:
+        """Joint model-space windows of all groups for ``dates``; 0 where a group has none."""
+        n_groups = len(self.joint_index)
+        n_steps, n_feat = self.decoder.seq_length, self.decoder.output_proj.out_features
+        out = torch.zeros(n_groups, len(dates), n_steps, n_feat)
+        for c in torch.arange(len(dates)).split(max(1, 100_000 // n_groups)):
+            shocks = self._joint_shocks(range(n_groups), self.joint_state[dates[c]].to(device))
+            for k in range(n_groups):
+                row = self.joint_index.cpu()[k, dates[c]]
+                ok = row >= 0
+                if ok.any():
+                    y = self._sample_rows(row[ok], k, shocks[k][ok.to(device)], device)
+                    out[k, c[ok]] = y.cpu()
+        return out
+
+    def _sample_rows(
+        self,
+        row: Tensor,
+        group: int,
+        eps: Tensor,
+        device: torch.device,
+        temperature: float = 1.0,
+        sampler: str = "posterior",
+        shift: Optional[Tensor] = None,
+    ) -> Tensor:
+        """Model-space windows of one group from its stored windows ``row`` and shocks ``eps``."""
+        mu = self.posterior_mu[row].to(device)
+        if sampler == "posterior":
+            std = torch.exp(0.5 * self.posterior_log_var[row]).to(device)
+            z = mu + temperature * std * torch.randn_like(mu)
+        else:
+            z = temperature * torch.randn_like(mu)
+        regime = self.posterior_regime[row].to(device)
+        if shift is not None:
+            regime = regime + shift.to(device)
+        hot = torch.full((len(row),), group, device=device) if self.num_groups else None
+        return self.decoder.sample(self._condition(z, regime, hot), eps=eps)
+
+    def _pair_correlation(self, x: Tensor, have: Tensor, n_steps: int) -> Tensor:
+        """Correlation between groups per feature, shrunk toward the average pair.
 
         Args:
-            eps: Shocks, shape (groups, features, days); 0 where missing.
-            have: 1 where the group has data, shape (groups, days).
+            x: Values, shape (groups, days, features).
+            have: Whether the group has data, shape (groups, days).
             n_steps: Window length, i.e. how often each day occurs in overlapping windows.
 
         Returns:
-            Matrix of size groups * features, with the identity within each group.
+            Matrices, shape (features, groups, groups), with ones on the diagonal.
         """
-        n_groups, n_feat, n_days = eps.shape
-        size = n_groups * n_feat
-        x = eps.reshape(size, n_days).double()
-        mask = have.double().repeat_interleave(n_feat, dim=0)
+        mask = have.double()
+        x = x.double().permute(2, 0, 1)  # (features, groups, days)
+        mean = (x * mask).sum(dim=2) / mask.sum(dim=1).clamp(min=1)
+        x = (x - mean[..., None]) * mask
         power = x.pow(2) @ mask.T  # sum of squares of row i over the days that j has too
-        corr = (x @ x.T) / torch.sqrt(power * power.T).clamp(min=1e-12)
-        days = (mask @ mask.T) / n_steps
-
-        # Shrink toward the average over ticker pairs, per pair of features.
-        between = ~torch.eye(n_groups, dtype=torch.bool)
-        blocks = corr.view(n_groups, n_feat, n_groups, n_feat).transpose(1, 2)[between]
-        weight = days.view(n_groups, n_feat, n_groups, n_feat).transpose(1, 2)[between]
-        average = (blocks * weight).sum(dim=0) / weight.sum(dim=0).clamp(min=1e-12)
-        corr = (days * corr + self.SHRINK_DAYS * average.repeat(n_groups, n_groups)) / (
-            days + self.SHRINK_DAYS
-        )
-        # The model already makes a ticker's own shocks independent across features.
-        within = torch.eye(n_groups, dtype=torch.bool)
-        within = within.repeat_interleave(n_feat, 0).repeat_interleave(n_feat, 1)
-        corr = torch.where(within, torch.eye(size, dtype=torch.double), corr)
-        # Pairwise estimates need not form a valid correlation matrix: clip the eigenvalues,
-        # then whiten each ticker's block, so that it is the identity again.
-        values, vectors = torch.linalg.eigh((corr + corr.T) / 2)
-        corr = (vectors * values.clamp(min=1e-3)) @ vectors.T
-        values, vectors = torch.linalg.eigh(torch.where(within, corr, 0.0))
-        whiten = (vectors / torch.sqrt(values)) @ vectors.T
-        return (whiten @ corr @ whiten).float()
+        corr = (x @ x.mT) / torch.sqrt(power * power.mT).clamp(min=1e-12)
+        days = mask @ mask.T / n_steps
+        between = ~torch.eye(len(mask), dtype=torch.bool)
+        total = days[between].sum().clamp(min=1e-12)
+        average = (corr * days)[:, between].sum(dim=1) / total
+        corr = days * corr + self.SHRINK_DAYS * average[:, None, None]
+        corr = corr / (days + self.SHRINK_DAYS)
+        return torch.where(between, corr, 1.0)
 
     def _copula(self):
         copula = get_copula(self.copula_type, len(self.copula_mean), df=self.copula_df)
@@ -936,17 +1007,9 @@ class VAECopula(nn.Module):
             out = []
             for k, group in enumerate(groups):
                 row = rows[k, pick]
-                mu = self.posterior_mu[row].to(device)
-                if sampler == "posterior":
-                    std = torch.exp(0.5 * self.posterior_log_var[row]).to(device)
-                    z = mu + temperature * std * torch.randn_like(mu)
-                else:
-                    z = temperature * torch.randn_like(mu)
-                regime = self.posterior_regime[row].to(device)
-                if shift is not None:
-                    regime = regime + shift.to(device)
-                hot = torch.full((len(pick),), group, device=device) if self.num_groups else None
-                out.append(self.decoder.sample(self._condition(z, regime, hot), eps=shocks[k]))
+                out.append(
+                    self._sample_rows(row, group, shocks[k], device, temperature, sampler, shift)
+                )
             return torch.stack(out)
 
         if volatility is None:

@@ -976,3 +976,25 @@ def test_generate_joint_at_volatility():
         vae.generate_joint(5, [0, 2], volatility=torch.full((5,), 1e5), scales=scales)
     with pytest.raises(ValueError, match="80 volatilities"):
         vae.generate_joint(5, [0, 2], volatility=target)
+
+
+def test_joint_calibration_matches_the_real_correlation(monkeypatch):
+    """Calibration recovers the returns' correlation even from useless shock estimates."""
+    vae = _joint_vae(noise="student_t", correlated_noise=True)
+    windows, _, dates = _joint_data()
+    noise = lambda y, z: (torch.randn_like(y), torch.zeros_like(y))  # noqa: E731
+    monkeypatch.setattr(vae.decoder, "innovations", noise)
+    correlation = {}
+    for steps in (0, 4):
+        vae.fit_joint_sampler(windows, dates, calibration_steps=steps)
+        x = vae.generate_joint(1500, [0, 1])[..., 0]
+        correlation[steps] = np.corrcoef(x.reshape(2, -1).numpy())[0, 1]
+    assert correlation[0] < 0.3
+    assert abs(correlation[4] - 0.8) < 0.06
+
+
+def test_joint_shocks_link_only_the_same_feature():
+    corr = _joint_vae(correlated_noise=True).joint_corr
+    different = torch.arange(6)[:, None] % 2 != torch.arange(6) % 2
+    assert (corr[:, different] == 0).all()
+    assert torch.linalg.eigvalsh(corr).min() > 0
