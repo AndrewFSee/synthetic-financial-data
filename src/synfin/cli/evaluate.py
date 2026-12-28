@@ -8,19 +8,33 @@ Inputs:
 
 Both sides are compared in original feature units (the bundle's windows are
 un-scaled with its stored scaler).
+
+``--joint`` scores how several tickers move together instead (see
+:mod:`synfin.evaluation.joint_score`), for the files of ``synfin-generate --joint``:
+
+    --real-data       the folder with the run's ``<TICKER>_windows.npz`` bundles
+    --synthetic-data  the generated files without their ``_<TICKER>.npz`` ending
 """
 
 from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from synfin.data.preprocess import invert_scaling
-from synfin.evaluation.metrics import compute_all_metrics
+from synfin.evaluation.joint_score import joint_agreement
+from synfin.evaluation.metrics import (
+    RETURN_COLUMNS,
+    VOLUME_COLUMNS,
+    compute_all_metrics,
+    find_column,
+    save_report,
+)
 from synfin.utils.config import load_config
 from synfin.utils.logging import setup_logging
 
@@ -37,6 +51,15 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--config", default="configs/default.yaml", help="Uses `evaluation:`")
     parser.add_argument("--output", default=None, help="Default: evaluation.output_dir")
     parser.add_argument("--feature-names", nargs="+", default=None, help="For .npy inputs")
+    parser.add_argument(
+        "--joint",
+        action="store_true",
+        help="Score how the tickers of `synfin-generate --joint` move together: give the "
+        "folder of the real bundles, and the synthetic files without _<TICKER>.npz",
+    )
+    parser.add_argument(
+        "--tickers", nargs="+", default=None, help="With --joint (default: all with a file)"
+    )
     parser.add_argument("--no-tstr", action="store_true", help="Skip TSTR benchmark")
     parser.add_argument(
         "--rnn-metrics",
@@ -71,10 +94,136 @@ def load_synthetic(path: str) -> Tuple[np.ndarray, Optional[List[str]]]:
         return z["windows"], [str(c) for c in z["feature_names"]]
 
 
+def load_joint(
+    real_dir: str, synthetic_stem: str, tickers: Optional[Sequence[str]] = None
+) -> Tuple[List[str], np.ndarray, np.ndarray, List[str]]:
+    """Real windows of the same days and jointly generated windows of several tickers.
+
+    Args:
+        real_dir: Folder with a ``<TICKER>_windows.npz`` per ticker, from one training run.
+        synthetic_stem: Path of the generated files without ``_<TICKER>.npz``.
+        tickers: Tickers to use (default: every bundle that has a generated file).
+
+    Returns:
+        Tickers, real windows and synthetic windows, both of shape
+        (tickers, windows, seq_len, features), and the feature names.
+    """
+    bundles = {p.name[: -len("_windows.npz")]: p for p in Path(real_dir).glob("*_windows.npz")}
+    if not bundles:
+        raise ValueError(f"No <TICKER>_windows.npz bundles in {real_dir}.")
+    files = {t: Path(f"{synthetic_stem}_{t}.npz") for t in tickers or sorted(bundles)}
+    if tickers is None:
+        files = {t: p for t, p in files.items() if p.exists()}
+    missing = [t for t, p in files.items() if t not in bundles or not p.exists()]
+    if missing:
+        raise ValueError(f"No bundle or no generated file for {', '.join(missing)}.")
+    if len(files) < 2:
+        raise ValueError(f"Found {len(files)} files {synthetic_stem}_<TICKER>.npz; need two.")
+
+    real, dates, synthetic, names, runs = {}, {}, {}, {}, set()
+    for t, path in files.items():
+        real[t], _, names[t] = load_real(str(bundles[t]))
+        synthetic[t], synthetic_names = load_synthetic(str(path))
+        if synthetic_names != names[t]:
+            raise ValueError(
+                f"{t}: features {names[t]} in the bundle, {synthetic_names} in {path}."
+            )
+        with np.load(bundles[t]) as z:
+            if "train_dates" not in z:
+                raise ValueError(f"{bundles[t]} has no dates; train again to write a new one.")
+            dates[t] = z["train_dates"]
+        with np.load(path) as z:
+            if "joint_tickers" not in z:
+                raise ValueError(f"{path} was not generated with --joint, or by an older version.")
+            runs.add((tuple(z["joint_tickers"].tolist()), int(z["joint_seed"]), len(z["windows"])))
+    if len(runs) > 1:
+        raise ValueError(
+            f"The files {synthetic_stem}_<TICKER>.npz come from different runs. Generate them "
+            "again, or choose those of one run with --tickers."
+        )
+    if len({tuple(n) for n in names.values()}) > 1:
+        raise ValueError("The tickers don't have the same features.")
+
+    shared = None
+    for d in dates.values():
+        complete = d[d >= 0]
+        shared = complete if shared is None else np.intersect1d(shared, complete)
+    if len(shared) == 0:
+        raise ValueError("These tickers have no training windows of the same days.")
+    order = list(files)
+    # A ticker's dates are ascending, so its shared windows come out in the same order.
+    aligned = [real[t][np.isin(dates[t], shared)] for t in order]
+    return order, np.stack(aligned), np.stack([synthetic[t] for t in order]), names[order[0]]
+
+
+def evaluate_joint(args: argparse.Namespace, output_dir: str) -> None:
+    """``--joint``: score how the tickers move together, print and save the report."""
+    tickers, real, synthetic, names = load_joint(args.real_data, args.synthetic_data, args.tickers)
+    if real.shape[2:] != synthetic.shape[2:]:
+        raise ValueError(f"Shape mismatch: real {real.shape} vs synthetic {synthetic.shape}")
+    returns, volume = find_column(names, RETURN_COLUMNS), find_column(names, VOLUME_COLUMNS)
+    if returns is None:
+        raise ValueError(f"--joint needs the feature {RETURN_COLUMNS[0]}, got {names}.")
+    logger.info(
+        "%d tickers, %d real windows of the same days, %d synthetic",
+        len(tickers),
+        real.shape[1],
+        synthetic.shape[1],
+    )
+    report = joint_agreement(
+        real[..., returns],
+        synthetic[..., returns],
+        real[..., volume] if volume is not None else None,
+        synthetic[..., volume] if volume is not None else None,
+        tickers=tickers,
+    )
+    report = {
+        "tickers": tickers,
+        "n_real": real.shape[1],
+        "n_synthetic": synthetic.shape[1],
+    } | report
+    save_report(report, output_dir, "joint_evaluation_report.json")
+
+    print("\n" + "=" * 60)
+    print(f"  HOW {len(tickers)} TICKERS MOVE TOGETHER")
+    print("=" * 60)
+    print(f"  Joint score: {report['score']:.3f} / 1.000")
+    print(f"    same windows, tickers not linked: {report['score_if_separate']:.3f}")
+    print("    an independent sample of the same market: about 0.75 (the real data is noisy;")
+    print("    a model fitted to these very windows can score higher)")
+    print("  Terms (term, z = gap in standard errors):")
+    for name, t in report["terms"].items():
+        print(
+            f"    {name:22s} {t['term']:.2f}  z={t['z']:+5.1f}  "
+            f"(real {t['real']:.3f}, synthetic {t['synthetic']:.3f})"
+        )
+    day = report["worst_portfolio_day"]
+    print(f"  Worst day of an equal-weight portfolio in {day['days']} days (not scored):")
+    print(
+        f"    real {day['real']:.2f}, synthetic {day['synthetic_median']:.2f} "
+        f"[{day['synthetic_p5']:.2f}, {day['synthetic_p95']:.2f}], in units of one ticker's "
+        "daily standard deviation"
+    )
+    print("  Largest gaps in return correlation:")
+    for pair in report["pairs"][:3]:
+        print(
+            f"    {' - '.join(pair['tickers']):14s} real {pair['real']:.2f}, "
+            f"synthetic {pair['synthetic']:.2f}"
+        )
+    print("=" * 60)
+
+
 def main(argv=None) -> None:
     args = parse_args(argv)
     setup_logging(level=args.log_level)
     eval_cfg = load_config(args.config).get("evaluation", {}) if Path(args.config).exists() else {}
+    if args.joint:
+        try:
+            evaluate_joint(args, args.output or eval_cfg.get("output_dir", "reports"))
+        except ValueError as exc:
+            logger.error("%s", exc)
+            sys.exit(1)
+        return
 
     real, holdout, real_names = load_real(args.real_data)
     synthetic, synth_names = load_synthetic(args.synthetic_data)

@@ -309,6 +309,9 @@ def main(argv=None) -> None:
             logger.error("%s: %s", ticker, exc)
             sys.exit(1)
         out = _to_output(np.concatenate(chunks), trained[ticker], data)
+        if joint:  # lets synfin-evaluate --joint notice files of different runs
+            out["joint_tickers"] = np.array(tickers)
+            out["joint_seed"] = np.array(args.seed)
         path = output_dir / (f"{stem}_{ticker}.npz" if several else f"{stem}.npz")
         np.savez(path, **out)
         logger.info("Saved %s windows to %s", out["windows"].shape, path)

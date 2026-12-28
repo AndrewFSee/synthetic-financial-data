@@ -367,7 +367,7 @@ All tickers take their market conditions from the same training period, and thei
 - **The correlations are those of the training period,** which includes March 2020. In the calmer test period the real average was only 0.15. March 2020 also dominates the most turbulent days.
 - **Only shared periods are used.** Tickers with short histories limit the choice: all 30 tickers together have 221 training windows in common, against 1,717 for the 25 with full histories. Pick tickers with `--tickers`.
 - It needs a model trained with a version that supports it; older checkpoints have to be retrained. It works with the `posterior` (default) and `prior` samplers, but `prior` weakens the links (average correlation 0.28) and makes crashes far too mild (worst day in 1,000: −2.7). Models trained before a correction was added keep working, without it.
-- `synfin-evaluate` scores one ticker at a time, so it doesn't measure how well they move together. `synfin-generate` prints the average return correlation.
+- `synfin-evaluate --joint` scores how well they move together (see [step 4](#4-evaluate-quality)); without it, one ticker is scored at a time.
 
 **Choosing the market's volatility.** With `--joint`, `--volatility` sets the average volatility of the generated tickers rather than each one's, so calm stocks stay calmer than volatile ones:
 
@@ -397,6 +397,17 @@ synfin-evaluate \
     --rnn-metrics \
     --plot-projections reports/vae_copula_AAPL/projections.png   # both optional
 ```
+
+For files written by `synfin-generate --joint`, `--joint` scores how the tickers move together. Give it the folder of the run's real windows, and the generated files without their `_<TICKER>.npz` ending:
+
+```bash
+synfin-evaluate --joint \
+    --real-data data/processed/AAPL+MSFT+JPM \
+    --synthetic-data data/synthetic/vae_copula_AAPL+MSFT+JPM_joint \
+    --output reports/joint                       # --tickers AAPL MSFT to use only some
+```
+
+It needs window bundles that store dates: train again if yours were written by an older version. See [Joint Score](#joint-score-several-tickers) for what it measures.
 
 The real training windows are the reference, and the never-seen test windows are the holdout for the TSTR and privacy checks. Every `scripts/*.py` file is equivalent to the matching `synfin-*` command.
 
@@ -489,6 +500,28 @@ The synthetic side of these statistics is noisy too, and the score accounts for 
 The **realism score** is the mean of six components, each in [0, 1]: `1 − KS statistic`, `1 − √MMD²`, the TSTR score (`1 − |z|/4` of the AUC gap), the privacy score (`1 −` excess memorization rate), the discriminative score `1 − 2·(AUC − 0.5)`, and the stylized-facts score. They are all reported under `realism_components`.
 
 As a sanity check on a known GARCH-t process, held-out data from the same process scores 0.89, time-shuffled data 0.75, and i.i.d. noise with matched mean and variance 0.57. The stylized-facts component alone gives 0.76, 0.48 and 0.00: shuffling keeps the tails but destroys every clustering term.
+
+### Joint Score (several tickers)
+The realism score judges one ticker at a time, so tickers generated separately score as well as tickers that share their crashes. `synfin-evaluate --joint` compares windows of the same days across tickers. It averages eight terms, each judged against its sampling noise like the stylized facts:
+
+- **Return correlation**: the average over all pairs, in all windows, in the calmest quarter and in the most turbulent tenth.
+- **Pair pattern**: whether the same pairs are the more correlated ones (4 or more tickers, and only if the real differences stand out from the noise).
+- **Shared crash days**: how often a ticker has one of its worst 5% of days when another one does.
+- **Volatility link** and **volume correlation** between tickers.
+- **Portfolio loss**: the worst 1% of days of an equal-weight portfolio.
+
+The report also gives the worst portfolio day in a history as long as the real one (not scored, since a single real maximum is too noisy), every pair's correlation, and the score the same windows would get if the tickers weren't linked.
+
+Real history is one noisy sample, so even an independent sample of the same market doesn't score 1: on simulated markets it averages 0.76 (above 0.5 in 95% of runs), and unlinked tickers score 0.0–0.15. A model is scored against the windows it was fitted to, so it can do better than that. For the shared 30-ticker VAE (mean of 3 seeds, 2,000 windows each):
+
+| Tickers | Joint score | Not linked |
+|---|---|---|
+| 25 large US companies | **0.93** | 0.04 |
+| … with the `prior` sampler | 0.44 | 0.04 |
+| AAPL, MSFT, JPM | **0.81** | 0.05 |
+| All 30, including 5 with short histories | **0.71** | 0.03 |
+
+An earlier version, whose links were too weak in crashes, scored 0.72 on the 25 companies. All 30 tickers share only 221 training windows from a calm period, where the model links them too strongly on turbulent days. The score barely reacts to the severity of single extreme days: correcting that (see [above](#3-generate-synthetic-data)) left it unchanged, so read the worst portfolio day as well.
 
 ### Post-hoc LSTM Suite (TimeGAN paper)
 `--rnn-metrics` runs the two post-hoc scores from the TimeGAN paper (Yoon et al., 2019). They are reported under `posthoc_rnn` and aren't part of the realism score.

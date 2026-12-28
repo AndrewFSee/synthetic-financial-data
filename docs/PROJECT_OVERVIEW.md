@@ -309,6 +309,11 @@ metrics use real-standardized features. The report also includes, outside the sc
 - **Post-hoc LSTM scores** from the TimeGAN paper (`--rnn-metrics`) and PCA/t-SNE plots
   (`--plot-projections`).
 
+All of this judges one ticker at a time. For jointly generated tickers, `synfin-evaluate --joint`
+([joint_score.py](../src/synfin/evaluation/joint_score.py)) scores how they move together: correlations
+in calm and turbulent markets, which pairs are linked, shared crash days, volatility, volume and
+portfolio losses. The 30-ticker VAE scores 0.93 on 25 US stocks; the same windows without links, 0.04.
+
 ## Structural-break datasets
 
 `synfin.structural_breaks` is a separate generator for testing change-point detectors. It produces
@@ -338,7 +343,6 @@ better. Work to compare with:
 **Next steps for this repo:**
 - **More controllable generation** (CoFinDiff-style). The VAE's volatility and ticker can be chosen;
   the trend can't yet, and neither can anything in the diffusion models.
-- **An evaluation of joint samples** that scores how stocks move together.
 
 ## How to run
 

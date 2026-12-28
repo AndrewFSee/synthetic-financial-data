@@ -94,6 +94,27 @@ def _bootstrap_se(
     return {k: float(np.std([d[k] for d in draws], ddof=1)) for k in draws[0]}
 
 
+def agreement_terms(
+    real: Dict[str, float],
+    synthetic: Dict[str, float],
+    se_real: Dict[str, float],
+    se_synthetic: Dict[str, float],
+) -> Dict[str, Dict[str, float]]:
+    """Compare statistics with their standard errors, see the module docstring."""
+    terms = {}
+    for k in real:
+        se = float(np.sqrt(se_real[k] ** 2 + se_synthetic[k] ** 2)) + 1e-12
+        z = (synthetic[k] - real[k]) / se
+        terms[k] = {
+            "real": real[k],
+            "synthetic": synthetic[k],
+            "se": se,
+            "z": float(z),
+            "term": float(max(0.0, 1.0 - abs(z) / 4.0)),
+        }
+    return terms
+
+
 def stylized_agreement(
     real_returns: np.ndarray,
     synthetic_returns: np.ndarray,
@@ -130,15 +151,5 @@ def stylized_agreement(
 
     se_real = _bootstrap_se(real_returns, rv, block_for(real_returns), n_boot, rng)
     se_synth = _bootstrap_se(synthetic_returns, sv, block_for(synthetic_returns), n_boot, rng)
-    terms = {}
-    for k in real:
-        se = float(np.sqrt(se_real[k] ** 2 + se_synth[k] ** 2)) + 1e-12
-        z = (synth[k] - real[k]) / se
-        terms[k] = {
-            "real": real[k],
-            "synthetic": synth[k],
-            "se": se,
-            "z": float(z),
-            "term": float(max(0.0, 1.0 - abs(z) / 4.0)),
-        }
+    terms = agreement_terms(real, synth, se_real, se_synth)
     return {"terms": terms, "score": float(np.mean([t["term"] for t in terms.values()]))}
