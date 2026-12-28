@@ -40,7 +40,7 @@ RETURN_COLUMNS = ("LogReturn",)
 VOLUME_COLUMNS = ("LogVolumeRel", "LogVolume", "Volume")
 
 
-def _find(names: Optional[List[str]], candidates) -> Optional[int]:
+def find_column(names: Optional[List[str]], candidates) -> Optional[int]:
     if not names:
         return None
     for c in candidates:
@@ -121,8 +121,8 @@ def compute_all_metrics(
     report["cross_correlation"] = cross_correlation_comparison(real_2d, synth_2d)
 
     # --- Stylized facts on unscaled returns, located by name ---
-    ret_idx = _find(feature_names, RETURN_COLUMNS)
-    vol_idx = _find(feature_names, VOLUME_COLUMNS)
+    ret_idx = find_column(feature_names, RETURN_COLUMNS)
+    vol_idx = find_column(feature_names, VOLUME_COLUMNS)
     if ret_idx is None:
         logger.warning("No 'LogReturn' feature name given; skipping stylized facts and TSTR.")
     else:
@@ -185,7 +185,7 @@ def compute_all_metrics(
     logger.info("Overall realism score: %.3f", report["realism_score"])
 
     if output_dir:
-        _save_report(report, output_dir)
+        save_report(report, output_dir)
     return report
 
 
@@ -236,7 +236,7 @@ def _realism_components(report: Dict) -> Dict[str, float]:
     return comps
 
 
-def _save_report(report: Dict, output_dir: str) -> None:
+def save_report(report: Dict, output_dir: str, filename: str = "evaluation_report.json") -> None:
     """Save the evaluation report as JSON."""
     path = Path(output_dir)
     path.mkdir(parents=True, exist_ok=True)
@@ -252,7 +252,7 @@ def _save_report(report: Dict, output_dir: str) -> None:
             return float(obj)
         raise TypeError(f"Not serializable: {type(obj)}")
 
-    report_path = path / "evaluation_report.json"
+    report_path = path / filename
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, default=_serialize, indent=2)
     logger.info("Evaluation report saved to %s", report_path)

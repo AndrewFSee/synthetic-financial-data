@@ -330,6 +330,49 @@ def test_generate_jointly(tmp_path):
         with pytest.raises(SystemExit):
             generate.main(base + args)
 
+    # synfin-evaluate --joint scores the linked files.
+    report = tmp_path / "reports" / "joint_evaluation_report.json"
+    real, stem = str(tmp_path / "processed" / "AAA+BBB"), str(tmp_path / "vae_copula_AAA+BBB")
+    score = ["--joint", "--output", str(report.parent), "--real-data", real, "--synthetic-data"]
+    evaluate.main(score + [stem + "_joint"])
+    result = json.loads(report.read_text())
+    assert result["tickers"] == ["AAA", "BBB"] and result["n_synthetic"] == 250
+    assert result["score"] > result["score_if_separate"]
+    for bad in ([stem], [stem + "_joint", "--tickers", "AAA"], [stem + "_nothing"]):
+        with pytest.raises(SystemExit):
+            evaluate.main(score + bad)
+
+
+def test_joint_evaluation_lines_up_the_days(tmp_path):
+    """Real windows of the same dates are paired, whatever each ticker is missing."""
+    days = np.arange(60)
+    windows = np.lib.stride_tricks.sliding_window_view(days, 5).astype(np.float32)
+    dates = {"AAA": windows[:, 0].astype(int), "BBB": windows[10:, 0].astype(int)}
+    dates["AAA"][20:24] = -1  # a gap in AAA's data; BBB starts 10 days later
+
+    def write(ticker, seed=1, joint=("AAA", "BBB"), **extra):
+        start = 10 if ticker == "BBB" else 0
+        bundle = dict(train=windows[start:, :, None], test=np.empty((0, 5, 1)))
+        bundle.update(scaler_center=[0.0], scaler_scale=[1.0], feature_cols=["LogReturn"])
+        np.savez(tmp_path / f"{ticker}_windows.npz", **bundle, **extra)
+        made = dict(windows=np.zeros((30, 5, 1)), feature_names=["LogReturn"])
+        np.savez(tmp_path / f"x_{ticker}.npz", **made, joint_tickers=list(joint), joint_seed=seed)
+
+    for ticker in dates:
+        write(ticker, train_dates=dates[ticker])
+    tickers, real, synthetic, names = evaluate.load_joint(str(tmp_path), str(tmp_path / "x"))
+    assert tickers == ["AAA", "BBB"] and names == ["LogReturn"]
+    np.testing.assert_array_equal(real[0], real[1])
+    np.testing.assert_array_equal(real[0, :, 0, 0], [*range(10, 20), *range(24, 56)])
+    assert synthetic.shape == (2, 30, 5, 1)
+
+    write("BBB", seed=2, train_dates=dates["BBB"])
+    with pytest.raises(ValueError, match="different runs"):
+        evaluate.load_joint(str(tmp_path), str(tmp_path / "x"))
+    write("BBB")
+    with pytest.raises(ValueError, match="no dates"):
+        evaluate.load_joint(str(tmp_path), str(tmp_path / "x"))
+
 
 def test_volatility_needs_a_vae(tmp_path):
     config = _write_config(tmp_path, "diffusion")

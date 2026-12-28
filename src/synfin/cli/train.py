@@ -122,6 +122,8 @@ def prepare_data(cfg: Dict[str, Any], tickers: Sequence[str]) -> Dict[str, Any]:
         out_dir = out_dir / run_name(tickers)
     out_dir.mkdir(parents=True, exist_ok=True)
     for ticker, d in result["tickers"].items():
+        # Which windows of different tickers cover the same days, for synfin-evaluate --joint.
+        dates = {"train_dates": d["train_dates"]} if "train_dates" in d else {}
         out = out_dir / f"{ticker}_windows.npz"
         np.savez(
             out,
@@ -133,6 +135,7 @@ def prepare_data(cfg: Dict[str, Any], tickers: Sequence[str]) -> Dict[str, Any]:
             scaler_center=np.array(d["scaler_params"]["center"]),
             scaler_scale=np.array(d["scaler_params"]["scale"]),
             log_volume_base=np.array(d["log_volume_base"]),
+            **dates,
         )
         logger.info("Saved window bundle to %s", out)
     return result
